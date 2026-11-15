@@ -65,6 +65,18 @@ class RepoMedic:
                 raise BlackBoxError(f"repomedic index failed: {msg}")
             return json.loads(out.read_text(encoding="utf-8"))
 
+    def replay(self, run_dir: Path, finding_id: str, against: Path, out: Path, label: str) -> dict:
+        """Re-run one finding's saved experiment against another tree (RepoMedic `replay`; no AI calls)."""
+        proc = subprocess.run([*self.cmd, "replay", str(run_dir), "--against", str(against), "--finding", finding_id,
+                               "--out", str(out), "--label", label, "--json"],
+                              capture_output=True, text=True, env=self._env(), timeout=1800)
+        try:
+            records = json.loads(proc.stdout)
+            return records[0]
+        except (ValueError, IndexError):
+            return {"finding_id": finding_id, "outcome": "replay_failed",
+                    "detail": (proc.stderr or proc.stdout).strip()[-400:]}
+
     def version(self) -> dict:
         """The exact RepoMedic code under test (commit + whether it had uncommitted changes)."""
         if not self.project or not (self.project / ".git").exists():

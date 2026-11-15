@@ -1,10 +1,16 @@
 """rmeval: replay real bug-fix history against RepoMedic.
 
   rmeval init <ws> --repo URL --before TAG --until TAG   clone, export old release, write rules
+  rmeval auto <ws>                                        everything below, unattended
+
   rmeval run <ws>                                         scan the old release (black box), save results
-  rmeval draft-key <ws>                                   list later commits + touched functions (key aid)
+  rmeval draft-key <ws>                                   list later commits + touched functions
+  rmeval build-key <ws>                                   key judge writes key.json (history only)
   rmeval lock-key <ws>                                    validate key.json and commit it
-  rmeval score <ws>                                       matches -> triage -> scoreboard
+  rmeval replay <ws>                                      re-run saved experiments on fixes/latest (no AI)
+  rmeval judge <ws>                                       match + triage judges
+  rmeval spot-check <ws>                                  sample judge decisions for a person
+  rmeval score <ws>                                       scoreboard
   rmeval status <ws>                                      what's done, what's next
 """
 
@@ -134,6 +140,103 @@ def score(ws: Path = typer.Argument(...)) -> None:
     typer.echo(f"Other      : {s['other_findings']}")
     typer.echo(f"Precision  : all {s['precision_all_findings']['precision']}, proven {s['precision_proven_findings']['precision']}")
     typer.echo("Wrote      : score.md, score.json (committed)")
+
+
+def _judge(model: str):
+    from .llm import ClaudeJudge, LLMError
+
+    try:
+        j = ClaudeJudge(model=model)
+        j.preflight()
+        return j
+    except LLMError as e:
+        _fail(e, 2)
+
+
+@app.command("build-key")
+def build_key_cmd(ws: Path = typer.Argument(...), judge_model: str = typer.Option("sonnet", help="Judge model."),
+                  issues: bool = typer.Option(True, help="Fetch linked GitHub issues/PRs with the gh CLI (public data).")) -> None:
+    """Write key.json with the key judge. It sees rules.md and the commit history only, never results/."""
+    from .judges import build_key
+    from .llm import LimitReached
+
+    try:
+        key = build_key(ws.resolve(), _judge(judge_model), fetch_issues=issues)
+    except LimitReached as e:
+        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
+    except (FileExistsError, FileNotFoundError, GitError) as e:
+        _fail(e)
+    typer.echo(f"Key        : {len(key['bugs'])} known bug(s), {len(key['excluded'])} excluded commit(s) -> key.json")
+    typer.echo(f"Next       : review key.json if you like, then rmeval lock-key {ws}")
+
+
+@app.command()
+def replay(ws: Path = typer.Argument(...), repomedic: Path | None = RM_OPT) -> None:
+    """Re-run RepoMedic's saved experiments against each fix commit and the latest code (Docker; no AI)."""
+    from .replay import replay_all
+
+    try:
+        data = replay_all(ws.resolve(), _rm(repomedic), log=typer.echo)
+    except (RuntimeError, GitError) as e:
+        _fail(e)
+    typer.echo(f"Replays    : {len(data['fix'])} against fix commits, {len(data['latest'])} against latest -> replays.json")
+
+
+@app.command()
+def judge(ws: Path = typer.Argument(...), judge_model: str = typer.Option("sonnet", help="Judge model."),
+          repomedic: Path | None = RM_OPT) -> None:
+    """Fill undecided matches and triage with independent judges (decisions already made are kept)."""
+    from .judges import judge_matches, judge_triage
+    from .llm import LimitReached
+
+    j = _judge(judge_model)
+    try:
+        n1 = judge_matches(ws.resolve(), j, log=typer.echo)
+        n2 = judge_triage(ws.resolve(), j, _rm(repomedic).index, log=typer.echo)
+    except LimitReached as e:
+        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
+    except RuntimeError as e:
+        _fail(e)
+    typer.echo(f"Judged     : {n1} match pair(s), {n2} other finding(s)")
+
+
+@app.command("spot-check")
+def spot_check_cmd(ws: Path = typer.Argument(...), rate: float = typer.Option(0.2, help="Share of judge decisions to sample."),
+                   seed: int | None = typer.Option(None, help="Random seed (recorded either way).")) -> None:
+    """Sample judge decisions for a person to confirm; the scoreboard reports the agreement rate."""
+    from .spotcheck import make_spotcheck
+
+    d = make_spotcheck(ws.resolve(), rate=rate, seed=seed)
+    typer.echo(f"Sampled    : {len(d['items'])} of {d['pool_size']} judge decisions -> spotcheck.json (seed {d['seed']})")
+    typer.echo(f"Next       : set person_agrees for each, then rmeval score {ws}")
+
+
+@app.command()
+def auto(
+    ws: Path = typer.Argument(..., help="A workspace made by `rmeval init`."),
+    model: str = typer.Option("sonnet", help="RepoMedic's model."),
+    judge_model: str = typer.Option("sonnet", help="Judges' model."),
+    use_replay: bool = typer.Option(True, "--replay/--no-replay", help="Re-run saved experiments on fixes/latest (Docker)."),
+    spot_rate: float = typer.Option(0.2, help="Share of judge decisions sampled for a human spot-check."),
+    poll_minutes: float = typer.Option(20, help="On a usage limit, retry every N minutes."),
+    max_wait_hours: float = typer.Option(8, help="Give up after waiting this long in total."),
+    fake: bool = typer.Option(False, hidden=True),
+    repomedic: Path | None = RM_OPT,
+) -> None:
+    """Everything after init, unattended: run -> key -> lock -> replay -> judges -> spot-check sample -> score."""
+    from .auto import auto as run_auto
+
+    try:
+        s = run_auto(ws.resolve(), _rm(repomedic), _judge(judge_model), model=model, fake_run=fake, use_replay=use_replay,
+                     spot_rate=spot_rate, poll_minutes=poll_minutes, max_wait_hours=max_wait_hours, log=typer.echo)
+    except (RuntimeError, TimeoutError, GitError, FileExistsError) as e:
+        _fail(e)
+    k = s["known_bugs"]
+    typer.echo(f"Known bugs : {k['found']} of {k['total']} found ({k['found_proven']} Proven, "
+               f"{k['confirmed_by_replay']} confirmed by replay)")
+    typer.echo(f"Precision  : all {s['precision_all_findings']['precision']}, proven {s['precision_proven_findings']['precision']}")
+    typer.echo(f"Scoreboard : {ws / 'score.md'}")
+    typer.echo(f"Then       : check spotcheck.json (person_agrees) and re-run rmeval score {ws}")
 
 
 @app.command()

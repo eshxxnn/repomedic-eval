@@ -134,7 +134,7 @@ def test_end_to_end_with_fake_run(tmp_path):
         score(ws)
     lock_key(ws)
 
-    with pytest.raises(NeedsInput, match="matches.json created"):
+    with pytest.raises(NeedsInput, match="matches.json: 1 pair"):
         score(ws)
     m = json.loads((ws / "matches.json").read_text(encoding="utf-8"))
     assert {p["bug_id"] for p in m["pairs"]} == {"B1"}
@@ -148,7 +148,8 @@ def test_end_to_end_with_fake_run(tmp_path):
     assert s["other_findings"]["total"] == 0
     md = (ws / "score.md").read_text(encoding="utf-8")
     assert "PLUMBING TEST ONLY" in md and "1 of 1" in md
-    assert all(done for _, done, _ in step_status(ws))
+    done = {name: ok for name, ok, _ in step_status(ws)}
+    assert done["scored"] and done["matches + triage decided"] and not done["spot-check by a person"]
     with pytest.raises(RuntimeError, match="no longer be changed"):
         lock_key(ws)
 

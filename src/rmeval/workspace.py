@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import gitops
 
-IGNORED = ["target/", "history/", "runs/"]
+IGNORED = ["target/", "history/", "runs/", "trees/"]  # trees/: exported fix/latest versions for replay
 
 
 def utcnow() -> str:
@@ -54,6 +54,7 @@ def load_case(ws: Path) -> Case:
 
 
 def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -136,6 +137,19 @@ def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | Non
     return case, {"files": files, "functions": len(inventory.get("units", []))}
 
 
+def _all_decided(ws: Path) -> bool:
+    m, t = ws / "matches.json", ws / "triage.json"
+    if not (m.exists() and t.exists()):
+        return False
+    return all(p.get("same_bug") in (True, False) for p in read_json(m)["pairs"]) and \
+        all(i.get("verdict") for i in read_json(t)["items"])
+
+
+def _spot_done(ws: Path) -> bool:
+    p = ws / "spotcheck.json"
+    return p.exists() and all(i.get("person_agrees") in (True, False) for i in read_json(p)["items"])
+
+
 def step_status(ws: Path) -> list[tuple[str, bool, str]]:
     """What has been done so far, in order."""
     def committed(p: str) -> bool:
@@ -145,9 +159,10 @@ def step_status(ws: Path) -> list[tuple[str, bool, str]]:
         ("init: case, rules, inventory", committed("case.json") and committed("rules.md"), "rmeval init"),
         ("run: RepoMedic results saved", committed("results/run.json"), "rmeval run"),
         ("key: draft made", (ws / "key.draft.json").exists(), "rmeval draft-key"),
-        ("key: written and locked", committed("key.json"), "write key.json, then rmeval lock-key"),
-        ("matches judged", (ws / "matches.json").exists(), "rmeval score"),
-        ("other findings triaged", (ws / "triage.json").exists(), "rmeval score"),
+        ("key: written and locked", committed("key.json"), "rmeval build-key (or write key.json), then rmeval lock-key"),
+        ("replay (optional, needs Docker)", (ws / "replays.json").exists(), "rmeval replay"),
+        ("matches + triage decided", _all_decided(ws), "rmeval judge (or fill matches.json / triage.json)"),
         ("scored", committed("score.md"), "rmeval score"),
+        ("spot-check by a person", _spot_done(ws), "rmeval spot-check, fill person_agrees, rmeval score"),
     ]
     return steps

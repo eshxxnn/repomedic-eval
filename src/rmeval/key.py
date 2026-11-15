@@ -56,6 +56,6 @@ def lock_key(ws: Path) -> str:
     problems = validate_key(read_json(key_path), read_json(ws / "inventory.json"))
     if problems:
         raise ValueError("key.json is not valid:\n  - " + "\n  - ".join(problems))
-    paths = ["key.json"] + [p for p in ("key.draft.json", "key.template.json") if (ws / p).exists()]
+    paths = ["key.json"] + [p for p in ("key.draft.json", "key.template.json", "judgments") if (ws / p).exists()]
     sha = gitops.ws_commit(ws, "[rmeval] answer key locked (written after the run, before comparison)", paths)
     return sha or gitops.git(["rev-parse", "HEAD"], cwd=ws).strip()
