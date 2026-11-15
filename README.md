@@ -28,18 +28,39 @@ The result is `score.md` (readable) and `score.json` (data) in the workspace.
 ## What `auto` does
 
 ```
-run ─► draft-key ─► build-key ─► lock-key ─► replay ─► judge ─► spot-check sample ─► score
- │        │            │            │           │         │
-RepoMedic list later  key judge   key is      re-run    match + triage judges
-scans the commits +   decides     committed   saved     for whatever replay
-old       functions   from        (locked)    experiments couldn't decide
-release   touched     history only            on fix/latest
+run ─► baseline ─► draft-key ─► build-key ─► lock-key ─► replay ─► judge ─► spot-check sample ─► score
+ │        │           │            │            │           │         │
+RepoMedic plain       list later  key judge   key is      re-run    match judge; decoys;
+scans the "find the   commits +   decides     committed   saved     two-vote triage judges
+old       bugs"       functions   from        (locked)    experiments for RepoMedic AND
+release   prompt      touched     history only            on fix/latest the baseline
 ```
 
 Each step is skipped when already done, so `auto` can be re-run after any interruption. Every step
-also exists as its own command (`run`, `draft-key`, `build-key`, `lock-key`, `replay`, `judge`,
-`spot-check`, `score`, `status`) for doing parts by hand. A person can always write `key.json`, or
-fill `matches.json` / `triage.json`, instead of the judges.
+also exists as its own command (`run`, `baseline`, `draft-key`, `build-key`, `lock-key`, `replay`,
+`judge`, `rejudge`, `spot-check`, `score`, `status`) for doing parts by hand. A person can always write
+`key.json`, or fill `matches.json` / `triage.json`, instead of the judges.
+
+## Compared with a plain prompt
+`baseline` asks the same model to "find the bugs" in each scanned file (same files, same line-numbered
+code), with none of RepoMedic's method. Its findings go through the same key, match judge and triage
+judges, so the scoreboard can show side by side: known bugs found, findings reported, real defects,
+false alarms, and precision. Only RepoMedic has sandbox proofs and replay; that's part of what it adds.
+
+## The triage judge is strict, two-voted and calibrated
+- **Verdict scale:** `real_significant`, `real_minor`, `design_choice`, `not_a_bug`, `unsure`, plus a
+  status (`still_present` / `fixed_later` / `unknown`). The scoreboard reports two precisions:
+  *any real defect* and *worth fixing*.
+- **Skeptic first:** the judge must write the strongest case *against* the claim before deciding.
+- **Two independent votes** (default Sonnet + Opus). They must agree on real vs. not real, otherwise
+  the finding is `unsure`. Two "real" votes take the milder severity.
+- **Decoys:** findings whose buggy behavior was *observed* are turned into false claims by swapping
+  expected and actual. They're judged exactly like real findings. Every decoy the judges call real is
+  a measured judge error, and the scoreboard prints that leniency rate.
+- **No nudging:** a replay result is shown only when it says the behavior was later fixed, never
+  "still buggy" (which a false alarm would also be).
+- **`rejudge`** archives and commits the previous triage before re-deciding, so a stricter judge never
+  silently replaces earlier numbers. The key, matches and replay results are kept.
 
 ## Three kinds of decision, from strongest to weakest
 
@@ -53,7 +74,8 @@ fill `matches.json` / `triage.json`, instead of the judges.
 |---|---|---|
 | Key | `rules.md`, one commit's message, diff and linked issue/PR | RepoMedic's results |
 | Match | the known bug + its fix diff, one finding's claim | whether the finding was Proven |
-| Triage | one finding's claim, the function then and now, the replay result | the label, other findings |
+| Triage (×2) | one finding's claim, the function then and now, replay only if it says "fixed later" | the label, other findings, whether it's a decoy |
+| Baseline model | the scanned release's files only | history, fixes, the key, RepoMedic's results |
 
 Every judge decision is saved in `judgments/` with the model and a hash of the exact prompt.
 Commits that change no function from the scanned release are excluded by rule, without a judge.
@@ -77,11 +99,13 @@ Commits that change no function from the scanned release are excluded by rule, w
   **confirmed by replay**.
 - **Missed** known bugs with a reason: not inventoried, not inspected, no finding in that function,
   or a different finding in that function.
-- **Other findings**: `still_present` (a real bug nobody has fixed), `fixed_later`, `not_a_bug`
-  (false alarm) or `unsure`, with who decided each.
-- **Precision**, overall and for Proven findings only. False alarms among Proven findings are the
-  strictest number and are reported on their own.
-- **Who decided** (replay / judge / person) and the **spot-check agreement**.
+- **Other findings** by verdict (significant / minor / design choice / not a bug / unsure) and status,
+  with who decided each and whether the two judges disagreed.
+- **Precision: any real defect** and **precision: worth fixing**, overall and for Proven findings.
+  False alarms among Proven findings are the strictest number and are reported on their own.
+- **Judge calibration** (decoys accepted), **who decided** (replay / judges / person) and the
+  **spot-check agreement**.
+- **Compared with a plain prompt**, when the baseline was run.
 
 ## Picking a good case
 - Small to medium repo (about 100–300 functions; `init` prints the count).
