@@ -1,0 +1,61 @@
+"""The answer key: validate it, then lock it with a commit before anyone compares."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from . import gitops
+from .workspace import read_json
+
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def validate_key(key: dict, inventory: dict) -> list[str]:
+    """Problems that would make scoring meaningless. Empty list = valid."""
+    problems = []
+    unit_ids = {u["unit_id"] for u in inventory.get("units", [])}
+    if not isinstance(key.get("bugs"), list) or not isinstance(key.get("excluded", []), list):
+        return ["key.json needs a 'bugs' list (and optionally an 'excluded' list)"]
+    seen = set()
+    for i, b in enumerate(key["bugs"]):
+        where = f"bugs[{i}]"
+        bid = b.get("id")
+        if not bid:
+            problems.append(f"{where}: missing id")
+        elif bid in seen:
+            problems.append(f"{where}: duplicate id {bid}")
+        seen.add(bid)
+        if not SHA_RE.match(str(b.get("commit", ""))):
+            problems.append(f"{where} ({bid}): 'commit' must be the fixing commit's sha")
+        units = b.get("units")
+        if not units or not isinstance(units, list):
+            problems.append(f"{where} ({bid}): 'units' must list at least one function")
+        else:
+            for u in units:
+                if u not in unit_ids:
+                    problems.append(f"{where} ({bid}): unit {u!r} is not a function in the scanned release "
+                                    "(copy unit_id_in_release from key.draft.json)")
+        wb = str(b.get("wrong_behavior", "")).strip()
+        if len(wb) < 10 or wb.startswith("<"):
+            problems.append(f"{where} ({bid}): describe the wrong behavior in one sentence")
+    for i, e in enumerate(key.get("excluded", [])):
+        if not str(e.get("reason", "")).strip() or str(e.get("reason", "")).startswith("<"):
+            problems.append(f"excluded[{i}]: give a reason")
+    return problems
+
+
+def lock_key(ws: Path) -> str:
+    key_path = ws / "key.json"
+    if not key_path.is_file():
+        raise FileNotFoundError("write key.json first (see key.template.json and key.draft.json)")
+    if not gitops.is_committed_and_clean(ws, "results/run.json"):
+        raise RuntimeError("no saved RepoMedic results yet; the run must come before the key")
+    if (ws / "matches.json").exists() or (ws / "score.md").exists():
+        raise RuntimeError("scoring has already started; the key can no longer be changed")
+    problems = validate_key(read_json(key_path), read_json(ws / "inventory.json"))
+    if problems:
+        raise ValueError("key.json is not valid:\n  - " + "\n  - ".join(problems))
+    paths = ["key.json"] + [p for p in ("key.draft.json", "key.template.json") if (ws / p).exists()]
+    sha = gitops.ws_commit(ws, "[rmeval] answer key locked (written after the run, before comparison)", paths)
+    return sha or gitops.git(["rev-parse", "HEAD"], cwd=ws).strip()

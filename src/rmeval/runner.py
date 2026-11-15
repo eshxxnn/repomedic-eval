@@ -1,0 +1,84 @@
+"""Run RepoMedic on the old release (black box) and save the finished run into the workspace.
+
+Honesty rules enforced here:
+- one run per case: once results are saved, another run is refused (no re-rolling for a better score);
+  a paused run is RESUMED, not restarted, and every attempt is logged;
+- the run must happen before the answer key exists.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from . import gitops
+from .blackbox import RepoMedic
+from .workspace import load_case, read_json, utcnow, write_json
+
+
+class RunRefused(RuntimeError):
+    pass
+
+
+def _run_dirs(runs: Path) -> set[str]:
+    if not runs.is_dir():
+        return set()
+    return {d.name for d in runs.iterdir() if d.is_dir() and (d / "run.json").exists()}
+
+
+def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None = None,
+             verify: bool = True, fake: bool = False) -> dict:
+    case = load_case(ws)
+    if (ws / "results" / "run.json").exists():
+        raise RunRefused("this case already has saved results; one run per case (start a new case to run again)")
+    if (ws / "key.json").exists():
+        raise RunRefused("key.json already exists; the run must happen BEFORE the answer key is written")
+    target, runs = ws / "target", ws / "runs"
+    if not target.is_dir():
+        raise RunRefused("target/ is missing; run `rmeval init` first")
+
+    log_path = ws / "run_log.json"
+    log = read_json(log_path) if log_path.exists() else {"case": case.name, "attempts": []}
+    if not resume:
+        unfinished = [a for a in log["attempts"] if a.get("status") not in ("completed", None)]
+        if unfinished and not fake:
+            last = unfinished[-1]["run_id"]
+            raise RunRefused(f"run {last} did not finish ({unfinished[-1]['status']}); resume it with --resume {last}")
+
+    before = _run_dirs(runs)
+    if resume:
+        args = ["scan", "--resume", resume, "--runs-dir", str(runs)]
+    else:
+        args = ["scan", str(target), "--runs-dir", str(runs), "--model", model]
+        args += ["--fake"] if fake else (["--verify"] if verify else [])
+    started = utcnow()
+    rc = rm.run(args)
+
+    if resume:
+        run_id = resume
+    else:
+        new = sorted(_run_dirs(runs) - before)
+        if not new:
+            raise RunRefused(f"RepoMedic exited with code {rc} and created no run")
+        run_id = new[-1]
+    manifest = read_json(runs / run_id / "run.json")
+    status = manifest.get("status")
+
+    log["attempts"].append({
+        "run_id": run_id, "resumed": bool(resume), "started_at": started, "finished_at": utcnow(),
+        "exit_code": rc, "status": status, "status_detail": manifest.get("status_detail"),
+        "model": manifest.get("model", model), "verify": verify and not fake, "fake": fake,
+        "repomedic": rm.version(),
+    })
+    write_json(log_path, log)
+
+    if status != "completed":
+        gitops.ws_commit(ws, f"[rmeval] run {run_id} paused ({status})", ["run_log.json"])
+        return {"run_id": run_id, "status": status, "detail": manifest.get("status_detail"), "saved": False}
+
+    shutil.copytree(runs / run_id, ws / "results", dirs_exist_ok=False)
+    log["final_run_id"] = run_id
+    write_json(log_path, log)
+    gitops.ws_commit(ws, f"[rmeval] results of {run_id} saved (before any answer key exists)", ["run_log.json", "results"])
+    return {"run_id": run_id, "status": status, "saved": True, "counts": {
+        k: manifest.get(k) for k in ("completed_units", "failed_units", "findings_total", "findings_by_status")}}
