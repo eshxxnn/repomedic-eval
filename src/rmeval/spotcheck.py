@@ -29,11 +29,20 @@ def make_spotcheck(ws: Path, rate: float = 0.2, seed: int | None = None, minimum
             if str(p.get("decided_by", "")).startswith("judge"):
                 pool.append({"what": "match", "ref": f"{p['bug_id']} x {p['finding_id']}",
                              "decision": f"same_bug={p['same_bug']}: {p['note']}"})
-    if (ws / "triage.json").exists():
-        for i in read_json(ws / "triage.json")["items"]:
-            if str(i.get("decided_by", "")).startswith("judge"):
-                pool.append({"what": "triage", "ref": f"{i['finding_id']} at {i['where']}",
-                             "decision": f"{i['verdict']}: {i['note']}"})
+    for rel, what in (("triage.json", "triage"), ("baseline/triage.json", "baseline triage"),
+                      ("baseline/matches.json", "baseline match")):
+        if not (ws / rel).exists():
+            continue
+        data = read_json(ws / rel)
+        for i in data.get("items", data.get("pairs", [])):
+            if not str(i.get("decided_by", "")).startswith("judge"):
+                continue
+            if "verdict" in i:
+                pool.append({"what": what, "ref": f"{i['finding_id']} at {i['where']}",
+                             "decision": f"{i['verdict']} / {i.get('status')}: {i['note']}"})
+            else:
+                pool.append({"what": what, "ref": f"{i['bug_id']} x {i['finding_id']}",
+                             "decision": f"same_bug={i['same_bug']}: {i['note']}"})
     k = min(len(pool), max(minimum, round(len(pool) * rate)))
     sample = random.Random(seed).sample(pool, k) if pool else []
     for s in sample:

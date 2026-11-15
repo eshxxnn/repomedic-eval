@@ -175,9 +175,10 @@ def test_missed_bug_reason(tmp_path):
     [item] = t["items"]  # the fake finding on is_passing's `score > 50`, which upstream later fixed
     assert item["hint"] == "flagged code has changed or gone in the latest version"
     for i in t["items"]:
-        i["verdict"] = "fixed_later"
+        i.update(verdict="real_minor", status="fixed_later")
     (ws / "triage.json").write_text(json.dumps(t), encoding="utf-8")
     s = score(ws)
     assert s["known_bugs"]["found"] == 0
-    assert s["other_findings"]["fixed_later"] == len(t["items"]) and s["precision_all_findings"]["precision"] == 1.0
+    assert s["other_findings"]["status_of_real"] == {"fixed_later": len(t["items"])}
+    assert s["precision_all_findings"]["precision_any_defect"] == 1.0 and s["precision_all_findings"]["precision_worth_fixing"] == 0.0
     assert s["bugs"][0]["missed_reason"] == "inspected; no finding in this function"

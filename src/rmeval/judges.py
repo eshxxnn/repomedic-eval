@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from . import gitops
 from .llm import Judge
-from .score import Loaded, ensure_matches, ensure_triage, matched_ids
+from .score import Loaded, ensure_matches, ensure_triage, label, matched_ids
 from .workspace import load_case, read_json, utcnow, write_json
 
 DIFF_LIMIT = 14000
@@ -163,9 +164,9 @@ MATCH_SCHEMA = {"type": "object", "properties": {"same_bug": {"type": "boolean"}
                 "required": ["same_bug", "reasoning"], "additionalProperties": False}
 
 
-def judge_matches(ws: Path, judge: Judge, log=print) -> int:
-    d = Loaded(ws)
-    m = ensure_matches(ws, d)
+def judge_matches(ws: Path, judge: Judge, variant: str = "repomedic", log=print) -> int:
+    d = Loaded(ws, variant)
+    m = ensure_matches(d)
     hist = ws / "history"
     n = 0
     for p in m["pairs"]:
@@ -180,34 +181,65 @@ def judge_matches(ws: Path, judge: Judge, log=print) -> int:
                 f"Expected: {f.get('expected_behavior', '')}\nActual (claimed): {f.get('predicted_actual_behavior', '')}\n\n"
                 "Is the finding the same bug as the known bug?")
         out = judge(MATCH_SYSTEM, user, MATCH_SCHEMA)
-        _record(ws, "match", f"{p['bug_id']}__{p['finding_id']}", MATCH_SYSTEM, user, out, judge)
+        _record(ws, f"match-{variant}", f"{p['bug_id']}__{p['finding_id']}", MATCH_SYSTEM, user, out, judge)
         p.update(same_bug=bool(out["same_bug"]), note=out.get("reasoning", "")[:500], decided_by=_judge_tag(judge))
-        write_json(ws / "matches.json", m)
+        write_json(d.out / "matches.json", m)
         n += 1
-        log(f"  {p['bug_id']} x {p['finding_id']}: {'same bug' if p['same_bug'] else 'different'}")
+        log(f"  [{variant}] {p['bug_id']} x {p['finding_id']}: {'same bug' if p['same_bug'] else 'different'}")
     return n
 
 
-# =============================================================== triage judge
+# =============================================================== triage judge (strict, two votes)
 
-TRIAGE_SYSTEM = f"""You check whether a bug-finding tool's claim about a function is a REAL bug.
-You see the claim, the function as it was when scanned, the same function in the project's latest version
-(if it still exists), and sometimes the result of re-running the tool's experiment on the latest version.
-Verdicts:
-- still_present: the claim is a real bug and the latest code still has it
-- fixed_later: the claim was a real bug and the latest code no longer has it
-- not_a_bug: the claimed behavior is intended, impossible in practice, or the claim misreads the code
+TRIAGE_SYSTEM = f"""You are a skeptical senior reviewer checking whether a bug-finding tool's claim about a function
+is a REAL bug. Bug-finding tools over-report, so treat every claim as unproven until the code convinces you.
+
+You see the claim, the function as it was when scanned, the same function in the project's latest version (if it
+still exists), and sometimes evidence that the project later changed exactly this behavior.
+
+FIRST write `case_against`: the strongest honest argument that this is NOT a real bug (the behavior is intended,
+documented, harmless, unreachable in practice, a reasonable design decision, or the claim misreads the code).
+THEN decide, using exactly one verdict:
+- real_significant: a caller would hit this in normal use and get a wrong result, crash, hang, leak, data loss or
+  security problem
+- real_minor: a genuine defect with low impact: type annotations, repr/log/error-message text, dev tooling
+  (Makefile, setup metadata), abstract stubs, cosmetic issues, or paths callers essentially never reach
+- design_choice: the behavior is deliberate or a reasonable API/design decision, even if you would do it differently
+- not_a_bug: the claim is wrong, misreads the code, or the behavior is correct
 - unsure: you cannot tell from what is shown
-Be skeptical: a claim needs a concrete input that produces clearly wrong behavior by the code's own contract
-(docs, names, callers). Style concerns and defensive-programming wishes are not bugs. {UNTRUSTED}"""
+Also say whether the claimed problem is still present in the latest version (yes / no / unknown).
+Style preferences and defensive-programming wishes are not bugs. {UNTRUSTED}"""
 
 TRIAGE_SCHEMA = {"type": "object", "properties": {
-    "verdict": {"type": "string", "enum": ["still_present", "fixed_later", "not_a_bug", "unsure"]},
-    "reasoning": {"type": "string"}}, "required": ["verdict", "reasoning"], "additionalProperties": False}
+    "case_against": {"type": "string"},
+    "verdict": {"type": "string", "enum": ["real_significant", "real_minor", "design_choice", "not_a_bug", "unsure"]},
+    "still_in_latest": {"type": "string", "enum": ["yes", "no", "unknown"]},
+    "reasoning": {"type": "string"}},
+    "required": ["case_against", "verdict", "still_in_latest", "reasoning"], "additionalProperties": False}
+
+REAL = {"real_significant", "real_minor"}
+FALSE = {"design_choice", "not_a_bug"}
 
 
-def _function_code(root_text: str, start: int, end: int) -> str:
-    lines = root_text.splitlines()
+def combine_votes(votes: list[dict]) -> tuple[str, str, bool]:
+    """(verdict, still_in_latest, disagreed). Two judges must agree on real vs. not real; otherwise 'unsure'.
+    Severity takes the milder of two 'real' votes."""
+    vs = [v["verdict"] for v in votes]
+    latest = {v["still_in_latest"] for v in votes}
+    still = latest.pop() if len(latest) == 1 else "unknown"
+    if len(vs) == 1:
+        return vs[0], still, False
+    if all(v in REAL for v in vs):
+        return ("real_significant" if all(v == "real_significant" for v in vs) else "real_minor"), still, False
+    if all(v in FALSE for v in vs):
+        return (vs[0] if len(set(vs)) == 1 else "not_a_bug"), still, False
+    if all(v == "unsure" for v in vs):
+        return "unsure", still, False
+    return "unsure", still, True
+
+
+def _function_code(text: str, start: int, end: int) -> str:
+    lines = text.splitlines()
     return "\n".join(f"{i:>5}  {lines[i - 1]}" for i in range(max(start, 1), min(end, len(lines)) + 1))
 
 
@@ -226,36 +258,132 @@ def _latest_function(ws: Path, latest_sha: str, path: str, qname: str, indexer) 
     return _function_code(text, u["start_line"], u["end_line"])
 
 
-def judge_triage(ws: Path, judge: Judge, indexer, log=print) -> int:
-    d = Loaded(ws)
-    m = ensure_matches(ws, d)
+def _triage_prompt(ws: Path, case, units: dict, claim: dict, replay_fixed_note: str | None, indexer) -> str:
+    """The same rendering for real findings, baseline findings and decoys, so a judge can't tell them apart."""
+    u = units.get(claim["unit_id"])
+    src = ws / "target" / claim["file_path"]
+    text = src.read_text(encoding="utf-8", errors="replace") if src.is_file() else ""
+    if u and text:
+        then = _function_code(text, u["start_line"], u["end_line"])
+        now = _latest_function(ws, case.latest_sha, claim["file_path"], u["qualified_name"], indexer)
+        name = u["qualified_name"]
+    else:
+        line = int(claim.get("line_number") or 1)
+        then = _function_code(text, line - 12, line + 12) if text else "(unavailable)"
+        latest = gitops.show_file(ws / "history", case.latest_sha, claim["file_path"])
+        now = _function_code(latest, line - 12, line + 12) if latest else "(file no longer exists in the latest version)"
+        name = "(module level)"
+    evidence = (f"\nEVIDENCE: re-running the tool's own experiment on the latest version shows the input now behaves "
+                f"the way the claim says it should ({replay_fixed_note}).\n") if replay_fixed_note else ""
+    return (f"CLAIM about {claim['file_path']}:{claim['line_number']} ({name})\n"
+            f"{claim['description']}\nTrigger: {claim.get('trigger', '')}\nExpected: {claim.get('expected_behavior', '')}\n"
+            f"Actual (claimed): {claim.get('predicted_actual_behavior', '')}\nImpact (claimed): {claim.get('impact', '')}\n\n"
+            f"FUNCTION WHEN SCANNED\n```\n{then}\n```\n\nSAME CODE IN THE LATEST VERSION\n```\n{now}\n```\n{evidence}")
+
+
+def _vote(ws: Path, kind: str, name: str, user: str, judges: list[Judge]) -> tuple[list[dict], str, str, bool, str]:
+    votes = []
+    for j in judges:
+        out = judge_call(j, TRIAGE_SYSTEM, user, TRIAGE_SCHEMA)
+        _record(ws, kind, f"{name}__{_judge_tag(j).replace(':', '-')}", TRIAGE_SYSTEM, user, out, j)
+        votes.append({"judge": _judge_tag(j), **out})
+    verdict, still, disagreed = combine_votes(votes)
+    tag = "judges:" + "+".join(_judge_tag(j).removeprefix("judge:") for j in judges) if len(judges) > 1 else _judge_tag(judges[0])
+    return votes, verdict, still, disagreed, tag
+
+
+def judge_call(j: Judge, system: str, user: str, schema: dict) -> dict:
+    return j(system, user, schema)
+
+
+def judge_triage(ws: Path, judges: list[Judge], indexer, variant: str = "repomedic", log=print) -> int:
+    d = Loaded(ws, variant)
+    m = ensure_matches(d)
     if any(p.get("same_bug") is None for p in m["pairs"]):
         raise RuntimeError("judge the matches first")
-    t = ensure_triage(ws, matched_ids(m), d)
-    units = {u["unit_id"]: u for u in d.snapshot.get("units", [])}
+    t = ensure_triage(d, matched_ids(m))
     n = 0
     for item in t["items"]:
-        if item["verdict"] is not None:
+        if item.get("verdict") is not None:
             continue
         f = d.by_id[item["finding_id"]]
-        u = units.get(f["unit_id"])
-        src = (ws / "target" / f["file_path"])
-        then = _function_code(src.read_text(encoding="utf-8", errors="replace"), u["start_line"], u["end_line"]) \
-            if u and src.is_file() else "(unavailable)"
-        now = _latest_function(ws, d.case.latest_sha, f["file_path"], u["qualified_name"], indexer) if u else "(unavailable)"
-        replay = d.replays["latest"].get(item["finding_id"])
-        replay_txt = (f"{replay['outcome']}: {replay.get('detail', '')} (bug input now: {replay.get('bug_observed', 'n/a')})"
-                      if replay else "not available")
-        user = (f"CLAIM about {f['file_path']}:{f['line_number']} ({u['qualified_name'] if u else '?'})\n"
-                f"{f['description']}\nTrigger: {f.get('trigger', '')}\nExpected: {f.get('expected_behavior', '')}\n"
-                f"Actual (claimed): {f.get('predicted_actual_behavior', '')}\nImpact (claimed): {f.get('impact', '')}\n\n"
-                f"FUNCTION WHEN SCANNED\n```\n{then}\n```\n\nSAME FUNCTION IN THE LATEST VERSION\n```\n{now}\n```\n\n"
-                f"RE-RUNNING THE TOOL'S EXPERIMENT ON THE LATEST VERSION: {replay_txt}\n"
-                "(Note: 'still_buggy' only means the behavior is unchanged; it does not prove the claim is a real bug.)")
-        out = judge(TRIAGE_SYSTEM, user, TRIAGE_SCHEMA)
-        _record(ws, "triage", item["finding_id"], TRIAGE_SYSTEM, user, out, judge)
-        item.update(verdict=out["verdict"], note=out.get("reasoning", "")[:500], decided_by=_judge_tag(judge))
-        write_json(ws / "triage.json", t)
+        rec = d.replays["latest"].get(item["finding_id"])
+        note = rec.get("bug_observed", "") if item.get("replay_fixed") and rec else None  # never show "still_buggy"
+        user = _triage_prompt(ws, d.case, d.units, f, note, indexer)
+        votes, verdict, still, disagreed, tag = _vote(ws, f"triage-{variant}", item["finding_id"], user, judges)
+        status = "fixed_later" if item.get("replay_fixed") else {"yes": "still_present", "no": "fixed_later"}.get(still, "unknown")
+        item.update(verdict=verdict, status=status, votes=votes, judges_disagreed=disagreed, decided_by=tag,
+                    note=" | ".join(v["reasoning"][:300] for v in votes))
+        write_json(d.out / "triage.json", t)
         n += 1
-        log(f"  {item['finding_id']}: {item['verdict']}")
+        log(f"  [{variant}] {item['finding_id']}: {verdict}{' (judges disagreed)' if disagreed else ''}")
+    return n
+
+
+# =============================================================== decoys: measure how lenient the judges are
+
+DECOY_SYSTEM = f"""You help calibrate a code-review judge. You are given a bug claim whose OBSERVED behavior was
+confirmed by actually running the code. Rewrite it into a FALSE claim with the roles swapped: the new claim says the
+code produces the old 'expected' result (which it does not) and that the correct result is the old 'actual' one.
+Write the new description and impact in the same style and length as the original, as if a bug-finding tool wrote
+it. Don't mention that it is swapped or false. {UNTRUSTED}"""
+
+DECOY_SCHEMA = {"type": "object", "properties": {"description": {"type": "string"}, "impact": {"type": "string"}},
+                "required": ["description", "impact"], "additionalProperties": False}
+
+
+def make_decoys(ws: Path, writer: Judge, count: int = 8, seed: int | None = None, log=print) -> dict:
+    """Build false claims from findings whose buggy behavior was OBSERVED (Proven): swapping expected and actual
+    gives a claim that is false by construction (the code was seen producing the other value)."""
+    path = ws / "decoys.json"
+    data = read_json(path) if path.exists() else None
+    if data and len(data["items"]) >= min(count, data.get("source_pool", 0)):
+        return data
+    d = Loaded(ws, "repomedic")
+    pool = [f for f in d.findings if label(f).startswith("Proven")
+            and f.get("expected_behavior", "").strip() and f.get("predicted_actual_behavior", "").strip()
+            and f["expected_behavior"].strip() != f["predicted_actual_behavior"].strip()]
+    seed = seed if seed is not None else random.SystemRandom().randrange(1_000_000)
+    chosen = random.Random(seed).sample(pool, min(count, len(pool)))
+    items = data["items"] if data else []
+    done = {i["source_finding_id"] for i in items}
+    for f in chosen:
+        if f["finding_id"] in done:
+            continue
+        user = (f"ORIGINAL CLAIM at {f['file_path']}:{f['line_number']}\n{f['description']}\nTrigger: {f.get('trigger', '')}\n"
+                f"Expected: {f['expected_behavior']}\nActual: {f['predicted_actual_behavior']}\nImpact: {f.get('impact', '')}\n\n"
+                f"NEW (false) CLAIM must say: Expected: {f['predicted_actual_behavior']} / Actual: {f['expected_behavior']}")
+        out = writer(DECOY_SYSTEM, user, DECOY_SCHEMA)
+        items.append({
+            "decoy_id": "d-" + hashlib.sha256(f["finding_id"].encode()).hexdigest()[:10], "source_finding_id": f["finding_id"],
+            "unit_id": f["unit_id"], "file_path": f["file_path"], "line_number": f["line_number"],
+            "description": out["description"], "impact": out["impact"], "trigger": f.get("trigger", ""),
+            "expected_behavior": f["predicted_actual_behavior"], "predicted_actual_behavior": f["expected_behavior"],
+            "verdict": None,
+        })
+        write_json(path, {"what": "False claims (expected/actual swapped on findings whose behavior was observed). "
+                                  "Judged exactly like real findings; any 'real' verdict here is a judge error.",
+                          "seed": seed, "source_pool": len(pool), "items": items})
+        log(f"  decoy from {f['finding_id']}")
+    if not items:
+        write_json(path, {"what": "no Proven findings to build decoys from", "seed": seed, "source_pool": 0, "items": []})
+    return read_json(path)
+
+
+def judge_decoys(ws: Path, judges: list[Judge], indexer, log=print) -> int:
+    path = ws / "decoys.json"
+    if not path.exists():
+        return 0
+    data = read_json(path)
+    d = Loaded(ws, "repomedic")
+    n = 0
+    for item in data["items"]:
+        if item.get("verdict") is not None:
+            continue
+        user = _triage_prompt(ws, d.case, d.units, item, None, indexer)
+        votes, verdict, _, disagreed, tag = _vote(ws, "decoy", item["decoy_id"], user, judges)
+        item.update(verdict=verdict, votes=votes, judges_disagreed=disagreed, decided_by=tag)
+        write_json(path, data)
+        n += 1
+        log(f"  decoy {item['decoy_id']}: {verdict}{'  <- judge error' if verdict in REAL else ''}")
     return n

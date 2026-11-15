@@ -1,12 +1,20 @@
-"""Score RepoMedic's saved results against the locked answer key.
+"""Score findings against the locked answer key.
 
-Two kinds of decision feed the score, and every one records who made it (`decided_by`):
+Two decision files per variant ("repomedic" in the workspace root, "baseline" in baseline/), and every
+decision records who made it (`decided_by`):
 - matches.json: for each known bug, every finding in the same function: is it the SAME bug?
-- triage.json: every other finding: still_present / fixed_later / not_a_bug / unsure.
+- triage.json: every other finding: how real is it (verdict) and is it still there (status)?
 
-They can be made by replay (mechanical: the saved experiment re-run against the fix or the latest
-code), by an independent judge (`rmeval judge`), or by a person. Scoring never guesses: anything
-undecided stops it with NeedsInput.
+Verdicts (strictest useful scale):
+  real_significant  a real bug a caller would hit in normal use (wrong result, crash, hang, data loss, security)
+  real_minor        a real defect with low impact (annotations, repr/log text, dev tooling, cosmetic)
+  design_choice     deliberate or reasonable behavior, even if debatable
+  not_a_bug         the claim is wrong or misreads the code
+  unsure            undecided, or the judges disagreed
+Status: still_present / fixed_later / unknown.
+
+Evidence order: replay (mechanical) > judges (two independent votes) > person. Scoring never guesses:
+anything undecided stops it with NeedsInput.
 """
 
 from __future__ import annotations
@@ -20,8 +28,10 @@ from .workspace import load_case, read_json, utcnow, write_json
 
 PROVEN = {"reproduced", "confirmed"}
 DISPROVEN = {"not_reproduced"}
-VERDICTS = {"still_present", "fixed_later", "not_a_bug", "unsure"}
-REAL = {"still_present", "fixed_later"}
+REAL = {"real_significant", "real_minor"}
+FALSE = {"design_choice", "not_a_bug"}
+VERDICTS = REAL | FALSE | {"unsure"}
+STATUSES = {"still_present", "fixed_later", "unknown"}
 
 
 class NeedsInput(Exception):
@@ -29,9 +39,9 @@ class NeedsInput(Exception):
 
 
 def label(f: dict) -> str:
-    if f["status"] in PROVEN:
+    if f.get("status") in PROVEN:
         return "Proven*" if f.get("proof_qualifier") else "Proven"
-    if f["status"] in DISPROVEN:
+    if f.get("status") in DISPROVEN:
         return "Disproven"
     return "Not yet proven"
 
@@ -62,11 +72,11 @@ def snippet_hint(hist: Path, latest_sha: str, f: dict) -> str:
 
 def _missed_reason(units: list[str], snapshot: dict, inspections: dict, unit_findings: dict) -> str:
     inventoried = {u["unit_id"] for u in snapshot.get("units", [])}
-    selected = set(snapshot.get("selected_unit_ids", inventoried))
+    selected = set(snapshot.get("selected_unit_ids") or inventoried)
     reasons = []
     for u in units:
         if u not in inventoried:
-            reasons.append("not inventoried by RepoMedic")
+            reasons.append("not inventoried")
         elif u not in selected:
             reasons.append("outside the scan's scope (--max-units)")
         elif u not in inspections or inspections[u].get("inspection_status") != "completed":
@@ -79,33 +89,49 @@ def _missed_reason(units: list[str], snapshot: dict, inspections: dict, unit_fin
     return "; ".join(sorted(set(reasons)))
 
 
-# ---------------------------------------------------------------- shared loading
+# ---------------------------------------------------------------- loading one variant
 
 class Loaded:
-    def __init__(self, ws: Path):
-        self.ws = ws
+    """Everything needed to judge/score one variant: 'repomedic' (results/) or 'baseline' (baseline/)."""
+
+    def __init__(self, ws: Path, variant: str = "repomedic"):
+        self.ws, self.variant = ws, variant
         self.case = load_case(ws)
-        self.results = ws / "results"
-        if not gitops.is_committed_and_clean(ws, "results/run.json"):
-            raise RuntimeError("no saved, committed RepoMedic results; run `rmeval run` first")
         if not gitops.is_committed_and_clean(ws, "key.json"):
             raise RuntimeError("the answer key isn't locked; run `rmeval lock-key` first (and don't edit it afterwards)")
         self.key = read_json(ws / "key.json")
-        self.findings = read_json(self.results / "findings.json")
-        self.snapshot = read_json(self.results / "snapshot.json")
+        if variant == "repomedic":
+            if not gitops.is_committed_and_clean(ws, "results/run.json"):
+                raise RuntimeError("no saved, committed RepoMedic results; run `rmeval run` first")
+            results = ws / "results"
+            self.findings = read_json(results / "findings.json")
+            self.snapshot = read_json(results / "snapshot.json")
+            self.inspections = _latest_inspections(results)
+            self.out = ws
+            rp = ws / "replays.json"
+            self.replays = read_json(rp) if rp.exists() else {"fix": {}, "latest": {}}
+        elif variant == "baseline":
+            bp = ws / "baseline" / "findings.json"
+            if not bp.exists():
+                raise RuntimeError("no baseline findings; run `rmeval baseline` first")
+            self.findings = read_json(bp)
+            self.snapshot = read_json(ws / "inventory.json")
+            self.inspections = {u["unit_id"]: {"inspection_status": "completed"} for u in self.snapshot.get("units", [])}
+            self.out = ws / "baseline"
+            self.replays = {"fix": {}, "latest": {}}
+        else:
+            raise ValueError(variant)
         self.by_id = {f["finding_id"]: f for f in self.findings}
+        self.units = {u["unit_id"]: u for u in self.snapshot.get("units", [])}
         self.unit_findings: dict[str, list[dict]] = {}
         for f in self.findings:
             self.unit_findings.setdefault(f["unit_id"], []).append(f)
-        rp = ws / "replays.json"
-        self.replays = read_json(rp) if rp.exists() else {"fix": {}, "latest": {}}
 
 
-def ensure_matches(ws: Path, data: Loaded | None = None) -> dict:
-    """matches.json: one pair per (known bug, finding in the same function). Replay evidence decides
-    a pair mechanically when the saved experiment shows the maintainers' fix changed exactly that behavior."""
-    d = data or Loaded(ws)
-    path = ws / "matches.json"
+def ensure_matches(d: Loaded) -> dict:
+    """One pair per (known bug, finding in the same function). Replay decides a pair mechanically when the
+    saved experiment shows the maintainers' fix changed exactly the flagged behavior."""
+    path = d.out / "matches.json"
     m = read_json(path) if path.exists() else {
         "instructions": "For each pair set same_bug to true only if the finding describes the SAME wrong behavior as "
                         "the known bug (rules.md). Record who decided in decided_by and add a short note.",
@@ -132,19 +158,18 @@ def ensure_matches(ws: Path, data: Loaded | None = None) -> dict:
     return m
 
 
-def ensure_triage(ws: Path, matched: set[str], data: Loaded | None = None) -> dict:
-    """triage.json: every finding that isn't a known bug. Replay against the latest code decides
-    `fixed_later` mechanically when the bug input now behaves as expected."""
-    d = data or Loaded(ws)
-    path = ws / "triage.json"
+def ensure_triage(d: Loaded, matched: set[str]) -> dict:
+    """Every finding that isn't a known bug. Replay against the latest code marks `replay_fixed` (the bug input
+    now behaves as the finding said it should): evidence the defect was real and was fixed later."""
+    path = d.out / "triage.json"
     t = read_json(path) if path.exists() else {
-        "instructions": "verdict: still_present (real bug, unfixed) | fixed_later (real bug, fixed after the scanned "
-                        "release) | not_a_bug (false alarm) | unsure. Judge from the code; hints are only clues.",
+        "instructions": "verdict: real_significant | real_minor | design_choice | not_a_bug | unsure; status: "
+                        "still_present | fixed_later | unknown. Judge from the code; hints are only clues.",
         "items": [],
     }
     t["items"] = [i for i in t["items"] if i["finding_id"] not in matched]
     have = {i["finding_id"] for i in t["items"]}
-    hist = ws / "history"
+    hist = d.ws / "history"
     for f in d.findings:
         if f["finding_id"] in matched or f["finding_id"] in have:
             continue
@@ -154,14 +179,14 @@ def ensure_triage(ws: Path, matched: set[str], data: Loaded | None = None) -> di
             "expected": f.get("expected_behavior", ""), "actual": f.get("predicted_actual_behavior", ""),
             "finding_label": label(f),
             "hint": snippet_hint(hist, d.case.latest_sha, f) if hist.is_dir() else "history/ missing",
-            "verdict": None, "note": "", "decided_by": None,
+            "verdict": None, "status": None, "note": "", "decided_by": None,
         })
     for i in t["items"]:
         rec = d.replays["latest"].get(i["finding_id"])
         i["replay_against_latest"] = rec["outcome"] if rec else None
-        if i["verdict"] is None and rec and rec["outcome"] == "fixed":
-            i.update(verdict="fixed_later", decided_by="replay",
-                     note=f"saved experiment re-run on the latest code: bug input now behaves correctly ({rec.get('bug_observed', '')})")
+        i["replay_fixed"] = bool(rec and rec["outcome"] == "fixed")
+        if i["replay_fixed"]:
+            i["status"] = "fixed_later"
     write_json(path, t)
     return t
 
@@ -170,22 +195,26 @@ def matched_ids(m: dict) -> set[str]:
     return {p["finding_id"] for p in m["pairs"] if p["same_bug"] is True}
 
 
-# ---------------------------------------------------------------- score
+def is_real(i: dict) -> bool:
+    return i.get("verdict") in REAL or bool(i.get("replay_fixed"))
 
-def score(ws: Path) -> dict:
-    d = Loaded(ws)
-    inspections = _latest_inspections(d.results)
 
-    m = ensure_matches(ws, d)
+def is_false(i: dict) -> bool:
+    return i.get("verdict") in FALSE and not i.get("replay_fixed")
+
+
+# ---------------------------------------------------------------- compute one variant
+
+def compute(d: Loaded) -> tuple[dict, list[dict]]:
+    m = ensure_matches(d)
     undecided = [p for p in m["pairs"] if p.get("same_bug") not in (True, False)]
     if undecided:
-        raise NeedsInput(f"matches.json: {len(undecided)} pair(s) need same_bug true/false (rmeval judge, or by hand)")
+        raise NeedsInput(f"{d.variant} matches.json: {len(undecided)} pair(s) need same_bug true/false")
     matched = matched_ids(m)
-
-    t = ensure_triage(ws, matched, d)
-    bad = [i for i in t["items"] if i.get("verdict") not in VERDICTS]
+    t = ensure_triage(d, matched)
+    bad = [i for i in t["items"] if i.get("verdict") not in VERDICTS or i.get("status") not in STATUSES]
     if bad:
-        raise NeedsInput(f"triage.json: {len(bad)} finding(s) need a verdict (rmeval judge, or by hand)")
+        raise NeedsInput(f"{d.variant} triage.json: {len(bad)} finding(s) need a verdict and status")
 
     bugs_out = []
     for b in d.key["bugs"]:
@@ -197,46 +226,26 @@ def score(ws: Path) -> dict:
             "id": b["id"], "units": b["units"], "wrong_behavior": b["wrong_behavior"], "commit": b["commit"],
             "found": bool(hits), "best_label": best, "finding_ids": [f["finding_id"] for f in hits],
             "confirmed_by_replay": any(p.get("replay_against_fix") == "fixed" for p in pairs),
-            "missed_reason": None if hits else _missed_reason(b["units"], d.snapshot, inspections, d.unit_findings),
+            "missed_reason": None if hits else _missed_reason(b["units"], d.snapshot, d.inspections, d.unit_findings),
         })
-
     n = len(bugs_out)
     found = [b for b in bugs_out if b["found"]]
-    verdict_of = {i["finding_id"]: i["verdict"] for i in t["items"]}
-    other_counts = Counter(verdict_of.values())
+    items = {i["finding_id"]: i for i in t["items"]}
 
     def precision(fids: list[str]) -> dict:
-        real = sum(1 for fid in fids if fid in matched or verdict_of.get(fid) in REAL)
-        false = sum(1 for fid in fids if verdict_of.get(fid) == "not_a_bug")
-        judged = real + false
-        return {"real": real, "false_alarms": false, "unsure": len(fids) - judged,
-                "precision": round(real / judged, 3) if judged else None}
+        real = [fid for fid in fids if fid in matched or is_real(items.get(fid, {}))]
+        significant = [fid for fid in fids if fid in matched or items.get(fid, {}).get("verdict") == "real_significant"]
+        false = [fid for fid in fids if fid not in matched and is_false(items.get(fid, {}))]
+        judged = len(real) + len(false)
+        return {"findings": len(fids), "real": len(real), "real_significant": len(significant), "false_alarms": len(false),
+                "unsure": len(fids) - judged,
+                "precision_any_defect": round(len(real) / judged, 3) if judged else None,
+                "precision_worth_fixing": round(len(significant) / judged, 3) if judged else None}
 
     all_ids = [f["finding_id"] for f in d.findings]
     proven_ids = [f["finding_id"] for f in d.findings if label(f).startswith("Proven")]
-
-    decided_by = Counter([p.get("decided_by") or "unrecorded" for p in m["pairs"]]
-                         + [i.get("decided_by") or "unrecorded" for i in t["items"]])
-    spot = _spotcheck_summary(ws)
-
-    run_log = read_json(ws / "run_log.json")
-    last = run_log["attempts"][-1] if run_log.get("attempts") else {}
-    results_commit, key_commit = gitops.first_commit_adding(ws, "results/run.json"), gitops.first_commit_adding(ws, "key.json")
-    order_ok = None
-    if results_commit and key_commit:
-        order_ok = gitops.is_ancestor(ws, results_commit, key_commit) and results_commit != key_commit
-    key_meta = d.key.get("generated_by") or "person"
-
-    out = {
-        "case": d.case.name, "scored_at": utcnow(),
-        "provenance": {
-            "repo": d.case.repo, "release": f"{d.case.before_ref} ({d.case.before_sha[:12]})",
-            "fixes_until": f"{d.case.until_ref} ({d.case.until_sha[:12]})", "latest": d.case.latest_sha[:12],
-            "run_id": run_log.get("final_run_id"), "repomedic": last.get("repomedic"), "model": last.get("model"),
-            "fake_run": any(a.get("fake") for a in run_log.get("attempts", [])),
-            "results_commit": results_commit, "key_commit": key_commit, "key_written_after_run": order_ok,
-            "key_written_by": key_meta,
-        },
+    others = t["items"]
+    summary = {
         "known_bugs": {
             "total": n, "found": len(found),
             "found_proven": sum(1 for b in found if b["best_label"] == "Proven"),
@@ -246,26 +255,89 @@ def score(ws: Path) -> dict:
             "confirmed_by_replay": sum(1 for b in found if b["confirmed_by_replay"]),
             "recall": round(len(found) / n, 3) if n else None,
         },
-        "other_findings": {"total": len(t["items"]), **{v: other_counts.get(v, 0) for v in sorted(VERDICTS)},
-                           "fixed_later_by_replay": sum(1 for i in t["items"] if i.get("decided_by") == "replay"),
-                           "proven_false_alarms": sum(1 for fid in proven_ids if verdict_of.get(fid) == "not_a_bug")},
+        "other_findings": {
+            "total": len(others),
+            "verdicts": dict(Counter(i["verdict"] for i in others)),
+            "status_of_real": dict(Counter(i["status"] for i in others if is_real(i))),
+            "fixed_later_confirmed_by_replay": sum(1 for i in others if i.get("replay_fixed")),
+            "judges_disagreed": sum(1 for i in others if i.get("judges_disagreed")),
+            "replay_contradicted_judges": sum(1 for i in others if i.get("replay_fixed") and i.get("verdict") in FALSE),
+            "proven_false_alarms": sum(1 for fid in proven_ids if fid not in matched and is_false(items.get(fid, {}))),
+        },
         "precision_all_findings": precision(all_ids),
-        "precision_proven_findings": precision(proven_ids),
-        "excluded_commits": len(d.key.get("excluded", [])),
-        "decisions_by": dict(decided_by),
-        "spot_check": spot,
+        "precision_proven_findings": precision(proven_ids) if d.variant == "repomedic" else None,
+        "decisions_by": dict(Counter([p.get("decided_by") or "unrecorded" for p in m["pairs"]]
+                                     + [i.get("decided_by") or "unrecorded" for i in others])),
         "bugs": bugs_out,
+    }
+    return summary, others
+
+
+def score(ws: Path) -> dict:
+    d = Loaded(ws, "repomedic")
+    main, others = compute(d)
+
+    baseline = None
+    if (ws / "baseline" / "findings.json").exists():
+        try:
+            b_summary, _ = compute(Loaded(ws, "baseline"))
+            meta = read_json(ws / "baseline" / "meta.json") if (ws / "baseline" / "meta.json").exists() else {}
+            baseline = {"status": "scored", "meta": meta, **b_summary}
+        except NeedsInput as e:
+            baseline = {"status": f"not fully judged ({e})"}
+
+    run_log = read_json(ws / "run_log.json")
+    last = run_log["attempts"][-1] if run_log.get("attempts") else {}
+    results_commit, key_commit = gitops.first_commit_adding(ws, "results/run.json"), gitops.first_commit_adding(ws, "key.json")
+    order_ok = None
+    if results_commit and key_commit:
+        order_ok = gitops.is_ancestor(ws, results_commit, key_commit) and results_commit != key_commit
+
+    out = {
+        "case": d.case.name, "scored_at": utcnow(),
+        "provenance": {
+            "repo": d.case.repo, "release": f"{d.case.before_ref} ({d.case.before_sha[:12]})",
+            "fixes_until": f"{d.case.until_ref} ({d.case.until_sha[:12]})", "latest": d.case.latest_sha[:12],
+            "run_id": run_log.get("final_run_id"), "repomedic": last.get("repomedic"), "model": last.get("model"),
+            "fake_run": any(a.get("fake") for a in run_log.get("attempts", [])),
+            "results_commit": results_commit, "key_commit": key_commit, "key_written_after_run": order_ok,
+            "key_written_by": d.key.get("generated_by") or "person",
+            "triage_judges": _triage_judges(others),
+        },
+        **main,
+        "excluded_commits": len(d.key.get("excluded", [])),
+        "judge_calibration": decoy_summary(ws),
+        "spot_check": _spotcheck_summary(ws),
+        "baseline": baseline,
         "coverage": {"units_inventoried": len(d.snapshot.get("units", [])),
-                     "units_inspected": sum(1 for r in inspections.values() if r.get("inspection_status") == "completed")},
+                     "units_inspected": sum(1 for r in d.inspections.values() if r.get("inspection_status") == "completed")},
     }
     write_json(ws / "score.json", out)
     from .report import render
 
-    (ws / "score.md").write_text(render(out, t["items"], d.by_id), encoding="utf-8")
+    (ws / "score.md").write_text(render(out, others, d.by_id), encoding="utf-8")
     paths = ["matches.json", "triage.json", "score.json", "score.md"] + [
-        p for p in ("spotcheck.json", "judgments", "replays.json", "replays") if (ws / p).exists()]
+        p for p in ("spotcheck.json", "judgments", "replays.json", "replays", "decoys.json", "baseline") if (ws / p).exists()]
     gitops.ws_commit(ws, "[rmeval] scored", paths)
     return out
+
+
+def _triage_judges(items: list[dict]) -> str:
+    who = sorted({i.get("decided_by") for i in items if i.get("decided_by")})
+    return ", ".join(who) or "n/a"
+
+
+def decoy_summary(ws: Path) -> dict:
+    p = ws / "decoys.json"
+    if not p.exists():
+        return {"status": "not done"}
+    items = [i for i in read_json(p)["items"] if i.get("verdict")]
+    if not items:
+        return {"status": "not judged"}
+    accepted = sum(1 for i in items if i["verdict"] in REAL)
+    rejected = sum(1 for i in items if i["verdict"] in FALSE)
+    return {"status": "done", "decoys": len(items), "accepted_as_real": accepted, "rejected": rejected,
+            "unsure": len(items) - accepted - rejected, "acceptance_rate": round(accepted / len(items), 3)}
 
 
 def _spotcheck_summary(ws: Path) -> dict:

@@ -1,11 +1,11 @@
 """`rmeval auto`: one command from an initialized case to a scoreboard.
 
 Order (each step skipped if already done, so it can be re-run after any interruption):
-run (resume after usage limits) -> draft key -> build key (judge) -> lock key -> replay (no AI) ->
-judge matches -> judge triage -> spot-check sample -> score.
+run (resume after usage limits) -> baseline (plain prompt) -> draft key -> build key (judge) -> lock key ->
+replay (no AI) -> match judges -> decoys -> triage judges (two votes) -> spot-check sample -> score.
 
-When the Claude subscription's usage limit is hit (by RepoMedic or by a judge), it waits and retries,
-checking every `poll_minutes`, up to `max_wait_hours`.
+The baseline runs BEFORE the key exists, like RepoMedic. When the Claude subscription's usage limit is hit
+(by RepoMedic, the baseline or a judge), it waits and retries every `poll_minutes`, up to `max_wait_hours`.
 """
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ import time
 from pathlib import Path
 
 from . import gitops
+from .baseline import run_baseline
 from .draft import draft_key
-from .judges import build_key, judge_matches, judge_triage
+from .judges import build_key, judge_decoys, judge_matches, judge_triage, make_decoys
 from .key import lock_key
 from .llm import LimitReached
 from .replay import replay_all
@@ -48,13 +49,16 @@ def _with_limit_retry(fn, waiter: Waiter):
             waiter.wait(str(e))
 
 
-def auto(ws: Path, rm, judge, *, model: str = "sonnet", fake_run: bool = False, use_replay: bool = True,
-         spot_rate: float = 0.2, poll_minutes: float = 20, max_wait_hours: float = 8, sleep=time.sleep, log=print) -> dict:
+def auto(ws: Path, rm, judges, *, model: str = "sonnet", fake_run: bool = False, use_replay: bool = True,
+         baseline_call=None, decoys: int = 8, spot_rate: float = 0.2, poll_minutes: float = 20,
+         max_wait_hours: float = 8, sleep=time.sleep, log=print) -> dict:
+    judges = judges if isinstance(judges, list) else [judges]
+    primary = judges[0]
     waiter = Waiter(poll_minutes, max_wait_hours, sleep, log)
 
-    # 1. run (black box), resuming through usage limits
+    # 1. RepoMedic run (black box), resuming through usage limits
     if not (ws / "results" / "run.json").exists():
-        log("[1/7] RepoMedic run")
+        log("[run] RepoMedic")
         resume = None
         log_path = ws / "run_log.json"
         if log_path.exists():
@@ -67,29 +71,43 @@ def auto(ws: Path, rm, judge, *, model: str = "sonnet", fake_run: bool = False, 
             resume = out["run_id"]
             waiter.wait(out.get("detail") or out["status"])
 
-    # 2-4. answer key: draft -> judge -> lock (judge never sees results)
+    # 2. baseline (plain prompt), before the key exists
+    if baseline_call is not None and not (ws / "baseline" / "findings.json").exists():
+        log("[baseline] plain 'find the bugs' prompt, file by file")
+        _with_limit_retry(lambda: run_baseline(ws, baseline_call, model, log=log), waiter)
+
+    # 3. answer key: draft -> judge -> lock (the key judge never sees results)
     if not gitops.is_committed_and_clean(ws, "key.json"):
         if not (ws / "key.draft.json").exists():
-            log("[2/7] draft key")
+            log("[key] draft")
             draft_key(ws, rm.index)
         if not (ws / "key.json").exists():
-            log("[3/7] build key (judge sees history only)")
-            _with_limit_retry(lambda: build_key(ws, judge, log=log), waiter)
-        log("[4/7] lock key")
+            log("[key] build (judge sees history only)")
+            _with_limit_retry(lambda: build_key(ws, primary, log=log), waiter)
+        log("[key] lock")
         lock_key(ws)
 
-    # 5. mechanical evidence
+    # 4. mechanical evidence
     if use_replay:
-        log("[5/7] replay saved experiments (fix commits, latest)")
+        log("[replay] saved experiments on fix commits and latest")
         replay_all(ws, rm, log=log)
 
-    # 6. judges
-    log("[6/7] judge matches and triage")
-    _with_limit_retry(lambda: judge_matches(ws, judge, log=log), waiter)
-    _with_limit_retry(lambda: judge_triage(ws, judge, rm.index, log=log), waiter)
+    variants = ["repomedic"] + (["baseline"] if (ws / "baseline" / "findings.json").exists() else [])
 
-    # 7. spot-check sample + score
-    log("[7/7] spot-check sample and score")
+    # 5. judges
+    for v in variants:
+        log(f"[judge] matches ({v})")
+        _with_limit_retry(lambda v=v: judge_matches(ws, primary, variant=v, log=log), waiter)
+    if decoys:
+        log("[judge] decoys (calibration)")
+        _with_limit_retry(lambda: make_decoys(ws, primary, count=decoys, log=log), waiter)
+        _with_limit_retry(lambda: judge_decoys(ws, judges, rm.index, log=log), waiter)
+    for v in variants:
+        log(f"[judge] triage ({v}, {len(judges)} vote(s))")
+        _with_limit_retry(lambda v=v: judge_triage(ws, judges, rm.index, variant=v, log=log), waiter)
+
+    # 6. spot-check sample + score
+    log("[score] spot-check sample and scoreboard")
     make_spotcheck(ws, rate=spot_rate)
     try:
         return score(ws)
