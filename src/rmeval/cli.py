@@ -185,6 +185,31 @@ def run(ws: Path = typer.Argument(...), model: str = typer.Option("sonnet"),
         typer.echo(f"Paused     : {out['run_id']} is {out['status']}. Resume: rmeval run {ws} --resume {out['run_id']}")
 
 
+@app.command("import-run")
+def import_run_cmd(ws: Path = typer.Argument(...), run: Path = typer.Argument(..., help="A finished RepoMedic run folder."),
+                   commit: str | None = typer.Option(None, help="RepoMedic commit that made it (recorded as reported)."),
+                   note: str = typer.Option("")) -> None:
+    """Use a RepoMedic run made outside rmeval as this case's next run (same code verified; before the key)."""
+    from .runner import RunRefused, import_run
+
+    try:
+        out = import_run(ws.resolve(), run.resolve(), commit, note)
+    except (RunRefused, FileNotFoundError) as e:
+        _fail(e)
+    typer.echo(f"Imported   : run {out['run_index']} = {out['run_id']} ({out['findings']} findings)")
+
+
+@app.command("import-baselines")
+def import_baselines_cmd(ws: Path = typer.Argument(...), source: Path = typer.Option(..., "--from", help="Case on the same release.")) -> None:
+    """Reuse another case's baselines for the same release (they never see RepoMedic)."""
+    from .baseline import import_baselines
+
+    try:
+        typer.echo(f"Reused     : {', '.join(import_baselines(ws.resolve(), source.resolve())) or 'nothing'}")
+    except RuntimeError as e:
+        _fail(e)
+
+
 @app.command()
 def baseline(ws: Path = typer.Argument(...), kind: str = typer.Option("plain", help="plain | matched | agent"),
              model: str = typer.Option("sonnet", help="Same model RepoMedic used.")) -> None:

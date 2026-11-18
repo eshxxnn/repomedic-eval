@@ -110,3 +110,45 @@ def run_commit(ws: Path, run: int = 1) -> str | None:
     log = read_json(ws / "run_log.json") if (ws / "run_log.json").exists() else {}
     done = [a for a in log.get("attempts", []) if a.get("status") == "completed" and a.get("run_index", 1) == run]
     return ((done[-1].get("repomedic") or {}).get("commit")) if done else None
+
+
+def import_run(ws: Path, run_path: Path, commit: str | None, note: str = "") -> dict:
+    """Bring in a RepoMedic run made outside rmeval (e.g. by the developer) as this case's next declared run.
+
+    Refused unless the run is completed and scanned exactly this case's release (same snapshot hash as RepoMedic's
+    inventory of target/ at init), and unless the key doesn't exist yet. The RepoMedic commit is recorded as given and
+    marked as reported (rmeval didn't run it, so it can't vouch for uncommitted changes)."""
+    case = load_case(ws)
+    nxt = next_run_index(ws)
+    if nxt is None:
+        raise RunRefused(f"this case already has all {case.runs} declared run(s)")
+    if (ws / "key.json").exists():
+        raise RunRefused("key.json already exists; runs must come BEFORE the answer key is written")
+    manifest = read_json(run_path / "run.json")
+    if manifest.get("status") != "completed":
+        raise RunRefused(f"run {manifest.get('run_id')} is {manifest.get('status')}, not completed")
+    if manifest.get("provider_kind") == "fake":
+        raise RunRefused("that run used the fake provider")
+    expected = read_json(ws / "inventory.json").get("snapshot_hash")
+    if not expected or manifest.get("snapshot_hash") != expected:
+        raise RunRefused(f"that run scanned different code (snapshot {str(manifest.get('snapshot_hash'))[:12]}, "
+                         f"this case's release is {str(expected)[:12]})")
+    dest = results_dir(ws, nxt)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(run_path, dest, dirs_exist_ok=False)
+    log_path = ws / "run_log.json"
+    log = read_json(log_path) if log_path.exists() else {"case": case.name, "attempts": []}
+    run_id = manifest["run_id"]
+    log["attempts"].append({
+        "run_index": nxt, "run_id": run_id, "imported": True, "imported_from": str(run_path), "imported_at": utcnow(),
+        "started_at": manifest.get("started_at"), "finished_at": manifest.get("finished_at"), "status": "completed",
+        "model": manifest.get("model"), "verify": manifest.get("verify_enabled"), "fake": False,
+        "repomedic": {"commit": commit, "dirty": None, "pinned": False, "reported_not_verified": True}, "note": note,
+    })
+    if nxt == 1:
+        log["final_run_id"] = run_id
+    log.setdefault("final_run_ids", {})[str(nxt)] = run_id
+    write_json(log_path, log)
+    rel = dest.relative_to(ws).as_posix()
+    gitops.ws_commit(ws, f"[rmeval] imported run {nxt} ({run_id}) made outside rmeval; snapshot verified", ["run_log.json", rel])
+    return {"run_index": nxt, "run_id": run_id, "findings": manifest.get("findings_total")}

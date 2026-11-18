@@ -274,3 +274,31 @@ def case_model(ws: Path) -> str:
     log = read_json(ws / "run_log.json") if (ws / "run_log.json").exists() else {}
     a = [x for x in log.get("attempts", []) if x.get("model")]
     return a[-1]["model"] if a else "sonnet"
+
+
+def import_baselines(ws: Path, other: Path, names=("baseline", "baseline-agent")) -> list[str]:
+    """Reuse baselines from another case on the SAME release. Baselines only ever see target/, never RepoMedic, so
+    rerunning them would spend usage for nothing. Refused unless both cases scanned the same commit."""
+    import shutil as _sh
+
+    from .workspace import load_case
+
+    a, b = load_case(ws), load_case(other)
+    if a.repo != b.repo or a.before_sha != b.before_sha:
+        raise RuntimeError("the other case is not the same repository release")
+    copied = []
+    for n in names:
+        src = other / n
+        if not (src / "findings.json").exists() or (ws / n).exists():
+            continue
+        (ws / n).mkdir(parents=True)
+        for f in ("findings.json", "meta.json"):
+            if (src / f).exists():
+                _sh.copy2(src / f, ws / n / f)
+        meta = read_json(ws / n / "meta.json") if (ws / n / "meta.json").exists() else {}
+        meta["reused_from"] = f"{b.name} ({other})"
+        write_json(ws / n / "meta.json", meta)
+        copied.append(n)
+    if copied:
+        gitops.ws_commit(ws, f"[rmeval] baselines reused from {b.name} (same release): {', '.join(copied)}", copied)
+    return copied
