@@ -62,9 +62,10 @@ def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None 
 
     before = _run_dirs(runs)
     if resume:
-        args = ["scan", "--resume", resume, "--runs-dir", str(runs)]
+        args = ["scan", "--resume", resume, "--runs-dir", str(runs), "--no-cache"]
     else:
-        args = ["scan", str(target), "--runs-dir", str(runs), "--model", model]
+        # --no-cache: every eval run is independent; never reuse answers from an earlier run of this case
+        args = ["scan", str(target), "--runs-dir", str(runs), "--model", model, "--no-cache"]
         args += ["--fake"] if fake else (["--verify"] if verify else [])
     started = utcnow()
     rc = rm.run(args)
