@@ -55,7 +55,7 @@ def _retry(fn, waiter: Waiter):
 
 
 def auto(ws: Path, rm, judges, *, model: str = "sonnet", fake_run: bool = False, use_replay: bool = True,
-         baseline_call=None, baselines: tuple[str, ...] = ("baseline",), agent_runner=None,
+         baseline_call=None, baselines: tuple[str, ...] = (), agent_runner=None,
          probe_call=None, calibration: bool = True, allow_unreviewed_key: bool = False,
          poll_minutes: float = 20, max_wait_hours: float = 8, sleep=time.sleep, log=print) -> dict:
     judges = judges if isinstance(judges, list) else [judges]

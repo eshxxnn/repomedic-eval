@@ -14,7 +14,8 @@ EVAL_VERSION = "2.0"
 # thresholds, frozen with the version
 CALIBRATION_PER_KIND = 12  # max calibration items of each kind per case
 AUDIT_REPEATS = 3  # re-runs of every Proven experiment on the scanned release
-REVIEW_RANDOM_RATE = 0.1  # share of the remaining judge decisions sampled for the person, besides the strata
+REVIEW_RANDOM_RATE = 0.1  # share of judge REJECTIONS sampled for the person (every judge credit is reviewed)
+BASELINE_SAMPLE = 30  # baseline findings judged for precision (known-bug matching stays exhaustive)
 SPECIFICITY_MIN_TRIGGER = 8  # characters
 SPECIFICITY_MIN_BEHAVIOR = 1  # '0' or 'None' are concrete; placeholders are rejected separately
 

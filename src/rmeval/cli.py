@@ -76,6 +76,15 @@ def _limit(fn):
         _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
 
 
+def read_json_safe(p: Path) -> dict:
+    from .workspace import read_json
+
+    try:
+        return read_json(p)
+    except (OSError, ValueError):
+        return {}
+
+
 def _pct(x) -> str:
     return "n/a" if x is None else f"{x * 100:.0f}%"
 
@@ -289,10 +298,17 @@ def judge(ws: Path = typer.Argument(...), judge_model: str = JUDGE_OPT, second_j
 
 
 @app.command()
-def review(ws: Path = typer.Argument(...)) -> None:
-    """Blind review of sampled judge decisions: your verdict first, then the pipeline's. Overrides the judges."""
-    from .review import review as do_review
+def review(ws: Path = typer.Argument(...),
+           everything: bool = typer.Option(False, "--all", help="Review every judge decision, not just credits, "
+                                           "disagreements and a sample of rejections.")) -> None:
+    """Blind review: every judge credit and disagreement (+ a sample of rejections). Your verdict first; it overrides."""
+    from .review import make_sample, review as do_review
 
+    if everything:
+        p = ws.resolve() / "review.json"
+        if p.exists() and not read_json_safe(p).get("everything"):
+            _fail("a review sample already exists; --all must be chosen before the review starts")
+        make_sample(ws.resolve(), everything=True)
     do_review(ws.resolve(), ask=input, say=typer.echo)
     typer.echo(f"Next       : rmeval score {ws}")
 
@@ -385,8 +401,9 @@ def _auto(ws: Path, rm, js, model, baselines, use_replay, allow_unreviewed_key, 
                     poll_minutes=poll_minutes, max_wait_hours=max_wait_hours, log=typer.echo)
 
 
-BASELINES_OPT = typer.Option("baseline,baseline-matched,baseline-agent",
-                             help="Comma list of baselines: baseline, baseline-matched, baseline-agent ('' for none).")
+BASELINES_OPT = typer.Option("baseline,baseline-agent",
+                             help="Comma list: baseline (plain prompt per file), baseline-agent (Claude Code, read-only), "
+                                  "baseline-matched (one call per function; costly, off by default). '' for none.")
 
 
 @app.command()

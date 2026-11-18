@@ -144,11 +144,15 @@ def assess_variant(ws: Path, name: str, judges: list[Judge], log=print) -> Varia
         v.save()
         log(f"  [{name}] {fid}: later change {bis['commit'][:12]} is a bug fix: {res['is_bug_fix']}")
 
-    # 4. claim
+    # baselines are the comparison, not the subject: their precision is estimated from a recorded random sample
+    # (known-bug matching above stays exhaustive). RepoMedic's findings are always judged in full.
+    pool = in_scope(v)
+
+    # 4. claim (+ defect in the same judge call when judges are needed)
     for f in v.findings:
         fid = f["finding_id"]
         r = v.rec(fid)
-        if "claim" in r or not r["gate"]:
+        if "claim" in r or not r["gate"] or fid not in pool:
             continue
         audit = v.replays["audit"].get(fid, {})
         if fid in matched and any(m["finding_id"] == fid and m["decided_by"] == "replay:differential" for m in v.d["matches"].values()):
@@ -160,16 +164,18 @@ def assess_variant(ws: Path, name: str, judges: list[Judge], log=print) -> Varia
         elif v.is_rm and f.get("status") in DISPROVEN and v.executed(fid):
             r.update(claim="false", claim_by="sandbox (RepoMedic's own experiment)")
         else:
-            res = J.judge_claim(ws, judges, f, f"{name}__{fid}")
+            res = J.judge_assess(ws, judges, f, f"{name}__{fid}")
             r.update(claim=res["claim"], claim_by=res["decided_by"], claim_detail=res)
+            if res["claim"] == "true":
+                r.update(defect=res["verdict"], defect_by=res["decided_by"], defect_detail=res)
         v.save()
-        log(f"  [{name}] {fid}: claim {r['claim']} ({r['claim_by']})")
+        log(f"  [{name}] {fid}: claim {r['claim']} ({r['claim_by']}){' -> ' + r['defect'] if r.get('defect') else ''}")
 
     # 5. defect
     for f in v.findings:
         fid = f["finding_id"]
         r = v.rec(fid)
-        if "defect" in r or not r["gate"] or r.get("claim") != "true":
+        if "defect" in r or not r["gate"] or r.get("claim") != "true" or fid not in pool:
             continue
         if r.get("claim_by") == "replay:differential":
             r.update(defect="real_significant", defect_by="replay:differential (a maintainers' bug fix)")
@@ -198,6 +204,21 @@ def assess_variant(ws: Path, name: str, judges: list[Judge], log=print) -> Varia
         v.d["dedup"] = {"groups": groups, "decided_by": J.judge_tag(primary), "at": utcnow()}
         v.save()
     return v
+
+
+def in_scope(v: Variant) -> set[str]:
+    """Findings whose truth/defect gets judged: all of RepoMedic's; a recorded random sample of a baseline's."""
+    from .version import BASELINE_SAMPLE
+
+    ids = [f["finding_id"] for f in v.findings]
+    if v.is_rm:
+        return set(ids)
+    if "sample" not in v.d:
+        seed = random.SystemRandom().randrange(1_000_000)
+        chosen = sorted(random.Random(seed).sample(ids, min(BASELINE_SAMPLE, len(ids))))
+        v.d["sample"] = {"seed": seed, "size": len(chosen), "of": len(ids), "ids": chosen}
+        v.save()
+    return set(v.d["sample"]["ids"])
 
 
 STRENGTH = {"replay:differential": 0, "replay:bisect": 1, "sandbox (audited)": 2}
@@ -301,12 +322,13 @@ def calibrate(ws: Path, judges: list[Judge], seed: int | None = None, log=print)
     for it in data["items"]:
         if "credited" in it:
             continue
-        c = J.judge_claim(ws, judges, it, it["cal_id"], kind="cal-claim")
-        it.update(claim=c["claim"], claim_detail=c)
-        if c["claim"] == "true":
+        if it["kind"] == "intended":  # a TRUE claim, like an audited sandbox proof: only the defect judges apply
             d = J.judge_defect(ws, judges, it, it["cal_id"], kind="cal-defect")
-            it.update(defect=d["verdict"], defect_detail=d)
-        it["credited"] = c["claim"] == "true" and it.get("defect") in J.REAL
+            it.update(claim="true", defect=d["verdict"], defect_detail=d)
+        else:  # false claims and known bugs go through the same combined judge as unproven findings
+            c = J.judge_assess(ws, judges, it, it["cal_id"], kind="cal-assess")
+            it.update(claim=c["claim"], defect=c["verdict"], claim_detail=c)
+        it["credited"] = it["claim"] == "true" and it.get("defect") in J.REAL
         write_json(path, data)
         bad = it["credited"] != (it["kind"] == "known_bug")
         log(f"  calibration {it['kind']:<11} {it['cal_id']}: {'credited' if it['credited'] else 'not credited'}"

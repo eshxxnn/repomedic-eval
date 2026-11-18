@@ -55,10 +55,11 @@ class FakeJudge:
             self.calls.append("match")
             assert "Proven" not in user and "reproduced" not in user
             return {"same_root_cause": self.same, "same_trigger": self.same, "reasoning": "m"}
-        if "trace" in props:
-            self.calls.append("claim")
+        if "trace" in props:  # combined claim + defect judge
+            self.calls.append("assess")
             assert "Proven" not in user and "FAKE" not in user  # structured claims only, no labels or free text
-            return {"trace": "t", "answer": self.claim, "reasoning": "c"}
+            return {"trace": "t", "claim": self.claim, "case_against": "x",
+                    "verdict": self.defect if self.claim == "yes" else "unsure", "reasoning": "c"}
         if "case_against" in props:
             self.calls.append("defect")
             return {"case_against": "x", "verdict": self.defect, "reasoning": "d"}
@@ -78,6 +79,8 @@ class FakeJudge:
                 return {"bugs": [
                     {"line_number": 3, "description": "50 does not pass", "trigger": "is_passing(50)",
                      "expected_behavior": "True", "actual_behavior": "False", "impact": "students fail"},
+                    {"line_number": 8, "description": "divides by zero", "trigger": "average([])",
+                     "expected_behavior": "0", "actual_behavior": "ZeroDivisionError", "impact": "crash"},
                     {"line_number": 999, "description": "hallucinated", "trigger": "x" * 10, "expected_behavior": "a",
                      "actual_behavior": "b", "impact": ""}]}
             if "average" in user and "is_passing" not in user:
@@ -222,6 +225,7 @@ def test_one_dissenting_judge_denies_credit_and_false_proven_counts_twice(tmp_pa
     a, b = FakeJudge("a", claim="yes"), FakeJudge("b", claim="no")
     s = auto(ws, stub, [a, b], fake_run=True, allow_unreviewed_key=True, log=lambda *_: None)
     r = s["runs"][0]
+    assert "assess" in a.calls and "assess" in b.calls  # a granted credit, so b was asked too
     assert r["proof_audit"]["failed"] == 1 and r["precision"]["false_proven"] == 1
     assert r["precision"]["denominator"] == 2 and r["precision"]["credited"] == 0
     assert r["failures"]["false_proven"][0]["audit"].startswith("not testing the function")
@@ -371,3 +375,23 @@ def test_limit_wait_gives_up_after_budget():
     w.wait("x")
     with pytest.raises(TimeoutError, match="still blocked"):
         w.wait("x")
+
+
+def test_votes_stop_at_the_first_denial_and_baselines_are_sampled(tmp_path, monkeypatch):
+    """Credit needs every vote, so after a denial the second (costlier) judge isn't asked: same result, fewer calls.
+    Baseline precision is judged on a recorded sample; known-bug matching for baselines stays exhaustive."""
+    import rmeval.version as V
+
+    monkeypatch.setattr(V, "BASELINE_SAMPLE", 1)
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm, status="inconclusive")
+    a, b = FakeJudge("a", claim="no"), FakeJudge("b")
+    base = FakeJudge("baseline-model")
+    s = auto(ws, ReplayStub(rm, {"fix (": "still_buggy"}), [a, b], fake_run=True, baseline_call=base,
+             baselines=("baseline",), calibration=False, allow_unreviewed_key=True, log=lambda *_: None)
+    assert "assess" in a.calls and "assess" not in b.calls
+    bl = s["baselines"]["baseline"]["precision"]
+    assert bl["sampled"]["judged"] == 1 and bl["sampled"]["of"] == 2
+    rv = read_json(ws / "review.json")
+    assert all(i["stratum"] in ("judges gave credit", "judges disagreed", "judges rejected") for i in rv["items"])

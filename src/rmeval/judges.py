@@ -54,12 +54,17 @@ def record(ws: Path, kind: str, name: str, system: str, user: str, output: dict,
     write_json(p, rec)
 
 
-def votes(ws: Path, kind: str, name: str, system: str, user: str, schema: dict, judges: list[Judge]) -> list[dict]:
+def votes(ws: Path, kind: str, name: str, system: str, user: str, schema: dict, judges: list[Judge],
+          grants=None) -> list[dict]:
+    """Ask the judges in order. With `grants` (does this vote grant credit?), stop at the first vote that doesn't:
+    credit needs every vote, so the remaining judges could not change the outcome. Saves calls, same result."""
     out = []
     for j in judges:
         o = j(system, user, schema)
         record(ws, kind, f"{name}__{judge_tag(j).replace(':', '-')}", system, user, o, j)
         out.append({"judge": judge_tag(j), **o})
+        if grants is not None and not grants(o):
+            break
     return out
 
 
@@ -219,7 +224,7 @@ def judge_fix_commit(ws: Path, judges: list[Judge], fid: str, commit: str, behav
     user = (f"BEHAVIOR THIS COMMIT CHANGED\n{behavior}\n\nCOMMIT {commit[:12]} ({info['date']})\nSubject: {info['subject']}\n"
             f"Body:\n{info['body'] or '(none)'}\n\nLINKED ISSUES/PRS\n{issues or '(none found)'}\n\n"
             f"DIFF\n```diff\n{_git_show(ws / 'history', commit)}\n```")
-    vs = votes(ws, "fix", f"{fid}__{commit[:12]}", FIX_SYSTEM, user, FIX_SCHEMA, judges)
+    vs = votes(ws, "fix", f"{fid}__{commit[:12]}", FIX_SYSTEM, user, FIX_SCHEMA, judges, grants=lambda o: o["is_bug_fix"])
     return {"is_bug_fix": all(v["is_bug_fix"] for v in vs), "votes": vs, "decided_by": tags(judges)}
 
 
@@ -247,7 +252,8 @@ def match_prompt(bug: dict, fix_diff: str, claim: dict) -> str:
 
 def judge_match(ws: Path, judges: list[Judge], bug: dict, fix_diff: str, claim: dict, name: str) -> dict:
     user = match_prompt(bug, fix_diff, claim)
-    vs = votes(ws, "match", name, MATCH_SYSTEM, user, MATCH_SCHEMA, judges)
+    vs = votes(ws, "match", name, MATCH_SYSTEM, user, MATCH_SCHEMA, judges,
+               grants=lambda o: o["same_root_cause"] and o["same_trigger"])
     same = all(v["same_root_cause"] and v["same_trigger"] for v in vs)
     return {"same_bug": same, "votes": vs, "decided_by": tags(judges),
             "judges_disagreed": len({v["same_root_cause"] and v["same_trigger"] for v in vs}) > 1,
@@ -293,18 +299,31 @@ def claim_prompt(ws: Path, claim: dict) -> str:
             f"CODE (as scanned)\n```\n{code}\n```")
 
 
-CLAIM_SYSTEM = f"""You check ONE factual question about a claim made by a bug-finding tool: if this code is run with
-the stated trigger, does it ACTUALLY produce the claimed actual behavior? Ignore whether that behavior is good or
-bad, intended or not. Trace the code step by step in `trace` first. Answer:
-- yes: the code clearly produces the claimed actual behavior for this trigger
-- no: the code clearly does not (the claim misreads the code, or the trigger cannot happen as stated)
-- cant_tell: it depends on code, data or environment you cannot see, or the claim is too vague to check
-Tools over-report; do not fill gaps in the claim for it. {UNTRUSTED}"""
+ASSESS_SYSTEM = f"""You review ONE claim made by a bug-finding tool, in two steps, strictly in this order.
 
-CLAIM_SCHEMA = {"type": "object", "properties": {
-    "trace": {"type": "string"}, "answer": {"type": "string", "enum": ["yes", "no", "cant_tell"]},
+STEP 1, the facts: if this code is run with the stated trigger, does it ACTUALLY produce the claimed actual behavior?
+Trace the code step by step in `trace`, then set `claim`:
+- yes: the code clearly produces the claimed actual behavior for this trigger
+- no: it clearly does not (the claim misreads the code, or the trigger cannot happen as stated)
+- cant_tell: it depends on code, data or environment you cannot see, or the claim is too vague to check
+Tools over-report; do not fill gaps in the claim for it.
+
+STEP 2, only if `claim` is yes: you are the prosecutor. Find the reason it is NOT a real, worth-fixing defect: intended
+or documented behavior, harmless, unreachable in real use, a reasonable design or API decision, a misunderstanding of
+the function's contract, a style or defensive-programming wish, or the proposed correct behavior is itself wrong.
+Write `case_against` as strongly as the code honestly allows, then `verdict`:
+- real_significant: a caller would hit this in normal use and get a wrong result, crash, hang, leak, data loss or
+  security problem, and the case against fails
+- real_minor: a genuine defect with low impact (annotations, message/log text, dev tooling, rare paths)
+- design_choice / not_a_bug / unsure
+If `claim` is not yes, write "n/a" as case_against and set verdict to unsure. {UNTRUSTED}"""
+
+ASSESS_SCHEMA = {"type": "object", "properties": {
+    "trace": {"type": "string"}, "claim": {"type": "string", "enum": ["yes", "no", "cant_tell"]},
+    "case_against": {"type": "string"},
+    "verdict": {"type": "string", "enum": ["real_significant", "real_minor", "design_choice", "not_a_bug", "unsure"]},
     "reasoning": {"type": "string"}},
-    "required": ["trace", "answer", "reasoning"], "additionalProperties": False}
+    "required": ["trace", "claim", "case_against", "verdict", "reasoning"], "additionalProperties": False}
 
 DEFECT_SYSTEM = f"""You are the prosecutor against a bug-finding tool. Assume its claimed behavior really happens
 (that was checked separately). Your job is to find the reason it is NOT a real, worth-fixing defect: the behavior is
@@ -328,7 +347,7 @@ DEFECT_SCHEMA = {"type": "object", "properties": {
 
 def combine_claim(vs: list[dict]) -> str:
     """'true' only if every judge says yes; 'false' if any says no; otherwise 'unknown'."""
-    answers = [v["answer"] for v in vs]
+    answers = [v.get("claim", v.get("answer")) for v in vs]
     if any(a == "no" for a in answers):
         return "false"
     if answers and all(a == "yes" for a in answers):
@@ -349,19 +368,30 @@ def combine_defect(vs: list[dict]) -> tuple[str, bool]:
     return "unsure", disagreed
 
 
-def judge_claim(ws: Path, judges: list[Judge], claim: dict, name: str, kind: str = "claim") -> dict:
-    vs = votes(ws, kind, name, CLAIM_SYSTEM, claim_prompt(ws, claim), CLAIM_SCHEMA, judges)
-    return {"claim": combine_claim(vs), "votes": [{"judge": v["judge"], "answer": v["answer"], "reasoning": v["reasoning"][:400]}
-                                                  for v in vs],
-            "judges_disagreed": len({v["answer"] for v in vs}) > 1, "decided_by": tags(judges)}
+def _brief_votes(vs: list[dict]) -> list[dict]:
+    return [{k: (str(v[k])[:400] if isinstance(v.get(k), str) else v.get(k))
+             for k in ("judge", "claim", "verdict", "case_against", "reasoning") if k in v} for v in vs]
+
+
+def judge_assess(ws: Path, judges: list[Judge], claim: dict, name: str, kind: str = "assess") -> dict:
+    """Claim check and defect verdict in ONE call per judge, stopping at the first judge that denies credit.
+    Returns claim ('true'/'false'/'unknown') and, when the claim is true, the defect verdict."""
+    vs = votes(ws, kind, name, ASSESS_SYSTEM, claim_prompt(ws, claim), ASSESS_SCHEMA, judges,
+               grants=lambda o: o["claim"] == "yes" and o["verdict"] in REAL)
+    c = combine_claim(vs)
+    verdict, ddis = combine_defect(vs) if c == "true" else (None, False)
+    return {"claim": c, "verdict": verdict, "decided_by": tags(judges), "votes": _brief_votes(vs),
+            "judges_disagreed": len({(v["claim"] == "yes" and v["verdict"] in REAL) for v in vs}) > 1,
+            "short_circuited": len(vs) < len(judges)}
 
 
 def judge_defect(ws: Path, judges: list[Judge], claim: dict, name: str, kind: str = "defect") -> dict:
-    vs = votes(ws, kind, name, DEFECT_SYSTEM, claim_prompt(ws, claim), DEFECT_SCHEMA, judges)
+    """Defect verdict alone, for claims already established mechanically (audited sandbox proof, bisection)."""
+    vs = votes(ws, kind, name, DEFECT_SYSTEM, claim_prompt(ws, claim), DEFECT_SCHEMA, judges,
+               grants=lambda o: o["verdict"] in REAL)
     verdict, disagreed = combine_defect(vs)
-    return {"verdict": verdict, "judges_disagreed": disagreed, "decided_by": tags(judges),
-            "votes": [{"judge": v["judge"], "verdict": v["verdict"], "case_against": v["case_against"][:400],
-                       "reasoning": v["reasoning"][:400]} for v in vs]}
+    return {"verdict": verdict, "judges_disagreed": disagreed, "decided_by": tags(judges), "votes": _brief_votes(vs),
+            "short_circuited": len(vs) < len(judges)}
 
 
 # =============================================================== duplicates
@@ -432,7 +462,7 @@ def memory_probe(ws: Path, model_call: Judge, judges: list[Judge], log=print) ->
             continue
         u = (f"KNOWN BUG\nFunction(s): {', '.join(b['units'])}\nWrong behavior: {b['wrong_behavior']}\n\n"
              f"MODEL'S ANSWER FROM MEMORY\n{listing}")
-        vs = votes(ws, "memory", f"recall-{b['id']}", RECALL_SYSTEM, u, RECALL_SCHEMA, judges)
+        vs = votes(ws, "memory", f"recall-{b['id']}", RECALL_SYSTEM, u, RECALL_SCHEMA, judges, grants=lambda o: o["describes"])
         recalled[b["id"]] = all(v["describes"] for v in vs)
         log(f"  memory probe {b['id']}: {'RECALLED' if recalled[b['id']] else 'not recalled'}")
     data = {"probed_at": utcnow(), "model": getattr(model_call, "describe", lambda: {})(), "answer": ans,

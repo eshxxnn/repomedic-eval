@@ -104,7 +104,8 @@ def _variant_section(v: dict, holdout: bool, title: str, short: bool = False) ->
           f"| Known bugs found | **{k['found']} of {k['total']}** ({_pct(k['recall'])}){_ci(k['recall_ci'])} |",
           f"| … proven mechanically (fails before the fix, passes after) | {k['found_by_replay']} |",
           f"| … recall without bugs the model recalled from memory | {_pct(k['recall_without_memorized'])} |",
-          f"| Findings | {pr['findings']} (+{pr['false_proven']} false-Proven penalty) |",
+          f"| Findings | {pr['findings']} (+{pr['false_proven']} false-Proven penalty)"
+          + (f"; precision estimated from a random sample of {pr['sampled']['judged']}" if pr.get("sampled") else "") + " |",
           f"| Credited unique defects | {pr['credited']} (by: {', '.join(f'{g} {n}' for g, n in pr['credited_by'].items()) or 'none'}) |",
           f"| **Precision, headline** ({pr['headline_basis']}) | **{_pct(pr['headline'])}** |",
           f"| Precision raw / leniency-corrected / mechanical evidence only | {_pct(pr['raw'])}{_ci(pr['raw_ci'])} / "

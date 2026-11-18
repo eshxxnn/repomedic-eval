@@ -37,8 +37,12 @@ The result is `score.md` (failures first) and `score.json` in the workspace, plu
 | 1. Specific | rule | no concrete trigger, or placeholder/identical actual vs. expected behavior |
 | 2. Known bug? | **differential replay**: the saved experiment fails on the fix commit's parent and passes on the fix; else strict match judges (same root cause AND same trigger, all agree) | it's only in the right function; the fix didn't change its experiment |
 | 3. Fixed later? | bisection finds the commit that changed the behavior; fix judges must all call it a bug fix | the change was a redesign, feature or refactor |
-| 4. Claim true? | RepoMedic's sandbox observation, **only if its proof passed rmeval's audit**; else claim judges (all must say yes) | any judge says no, or nobody can tell |
+| 4. Claim true? | RepoMedic's sandbox observation, **only if its proof passed rmeval's audit**; else judges (all must say yes) | any judge says no, or nobody can tell |
 | 5. A defect? | prosecutor judges told to find why it is NOT a real defect; all must say real; mildest severity | any judge says design choice / not a bug / unsure |
+
+When judges are needed for both 4 and 5, one call per judge answers them in order (facts first, then the case
+against). Judges vote in order (Sonnet, then Opus) and **stop at the first vote that denies credit**: credit needs every
+vote, so the remaining judges couldn't change the outcome. Opus is only ever asked to confirm credit.
 | 6. Unique | duplicate grouping by root cause | it repeats a finding already credited |
 
 Precision = credited unique defects ÷ **all** findings. A **false Proven** (failed audit) counts twice.
@@ -60,18 +64,20 @@ The upper 95% bound of the false-acceptance rate is subtracted from judge-credit
 headline precision uses mechanical evidence only.
 
 ## Baselines: the strongest cheap alternatives
-All three see only the scanned release and are scored by the same rules. RepoMedic's worst run is compared with the
+They see only the scanned release and are scored by the same rules. Known-bug matching is exhaustive for every
+baseline; their precision is estimated from a recorded random sample of 30 findings (they're the comparison, not the
+subject). Default: `baseline` and `baseline-agent`. RepoMedic's worst run is compared with the
 best of them on known bugs, worth-fixing defects, precision and cost per worth-fixing defect.
 - `baseline`: plain "find the bugs" prompt, file by file;
-- `baseline-matched`: plain prompt, one call per function (about RepoMedic's budget, none of its method);
+- `baseline-matched` (opt-in, costly): plain prompt, one call per function (about RepoMedic's budget);
 - `baseline-agent`: Claude Code with read-only tools (`--restricted`, Read/Grep/Glob) in a copy of the release;
   void if it reads any file outside that copy.
 
 ## The person's part
 - **Key review** before the key is locked: your verdict first, then the judges'. Results are never shown.
-- **Blind review** after judging: every judge disagreement, judge-credited significant findings and a random sample.
-  Your verdicts override the judges on those items; agreement and Cohen's kappa go on the scoreboard. Until done, the
-  scoreboard says **Unreviewed**.
+- **Blind review** after judging, sized by what can change the score: **every** decision where judges gave credit or
+  disagreed, plus a random sample of judge rejections (`--all` for everything). Your verdicts override the judges;
+  agreement and Cohen's kappa go on the scoreboard. Until done, the scoreboard says **Unreviewed**.
 
 ## Tracking progress across RepoMedic versions
 - `--runs N` at init: N runs declared up front; every run counts; the scoreboard shows the mean and the **worst**.

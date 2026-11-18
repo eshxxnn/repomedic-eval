@@ -19,9 +19,6 @@ from .stats import cohen_kappa
 from .version import REVIEW_RANDOM_RATE
 from .workspace import read_json, utcnow, variant_names, write_json
 
-STRATA_CAPS = {"judges disagreed": 15, "credited as significant by judges": 10}
-
-
 def _ask(ask, prompt: str, allowed: dict[str, str]) -> str:
     keys = "/".join(allowed)
     while True:
@@ -93,35 +90,50 @@ def review_key(ws, ask=input, say=print) -> dict:
 
 # =============================================================== blind review of judge decisions
 
-def make_sample(ws, seed: int | None = None) -> dict:
+def make_sample(ws, seed: int | None = None, everything: bool = False) -> dict:
+    """What the person reviews, sized by what can change the score (not by time):
+    - EVERY decision where judges gave credit (a lenient judge inflates RepoMedic's score; each one is checked),
+    - EVERY decision where the judges disagreed,
+    - a recorded random sample of judge rejections (a harsh judge only hurts RepoMedic; the sample measures it).
+    `everything=True` reviews every judge decision."""
     path = ws / "review.json"
     if path.exists():
         return read_json(path)
+    from .assess import apply_review_and_credit
+
     seed = seed if seed is not None else random.SystemRandom().randrange(1_000_000)
     rng = random.Random(seed)
-    pool = []
+    must, rest = [], []
     for name in variant_names(ws):
         v = Variant(ws, name)
+        apply_review_and_credit(v, None)
         for k, m in v.d["matches"].items():
-            if str(m["decided_by"]).startswith("judges"):
-                pool.append({"variant": name, "ref": f"match:{k}", "kind": "match",
-                             "stratum": "judges disagreed" if m.get("judges_disagreed") else "other"})
+            if not str(m["decided_by"]).startswith("judges"):
+                continue
+            item = {"variant": name, "ref": f"match:{k}", "kind": "match"}
+            if m["same_bug"]:
+                must.append({**item, "stratum": "judges gave credit"})
+            elif m.get("judges_disagreed"):
+                must.append({**item, "stratum": "judges disagreed"})
+            else:
+                rest.append({**item, "stratum": "judges rejected"})
         for fid, r in v.d["findings"].items():
             judged = str(r.get("claim_by", "")).startswith("judges") or str(r.get("defect_by", "")).startswith("judges")
             if not judged:
                 continue
+            item = {"variant": name, "ref": f"finding:{fid}", "kind": "finding"}
             dis = (r.get("claim_detail") or {}).get("judges_disagreed") or (r.get("defect_detail") or {}).get("judges_disagreed")
-            sig = r.get("defect") == "real_significant"
-            pool.append({"variant": name, "ref": f"finding:{fid}", "kind": "finding",
-                         "stratum": "judges disagreed" if dis else ("credited as significant by judges" if sig else "other")})
-    sample = []
-    for stratum, cap in STRATA_CAPS.items():
-        items = [p for p in pool if p["stratum"] == stratum]
-        sample += rng.sample(items, min(cap, len(items)))
-    rest = [p for p in pool if p["stratum"] == "other"]
-    sample += rng.sample(rest, min(len(rest), max(5, round(len(rest) * REVIEW_RANDOM_RATE))))
-    data = {"what": "Blind review: answer first, then see the pipeline's decision.", "seed": seed, "pool_size": len(pool),
-            "created_at": utcnow(), "items": [{**s, "done": False} for s in sample]}
+            if r.get("credited") and (r.get("evidence") or {}).get("group") in ("judges", "sandbox+judges"):
+                must.append({**item, "stratum": "judges gave credit"})
+            elif dis:
+                must.append({**item, "stratum": "judges disagreed"})
+            else:
+                rest.append({**item, "stratum": "judges rejected"})
+    picked = rest if everything else rng.sample(rest, min(len(rest), max(5, round(len(rest) * REVIEW_RANDOM_RATE))))
+    data = {"what": "Blind review: answer first, then see the pipeline's decision. Every judge credit and disagreement "
+                    "is included; rejections are sampled.", "seed": seed, "everything": everything,
+            "credit_and_disagreements": len(must), "rejections": len(rest), "rejections_sampled": len(picked),
+            "created_at": utcnow(), "items": [{**s, "done": False} for s in must + picked]}
     write_json(path, data)
     return data
 

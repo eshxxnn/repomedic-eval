@@ -73,16 +73,20 @@ def _review(ws: Path) -> dict | None:
 
 
 def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: set[str]) -> dict:
-    undecided = [fid for fid, r in v.d["findings"].items() if r.get("gate") and r.get("claim") is None]
+    sample = v.d.get("sample")
+    pool = set(sample["ids"]) if sample else {f["finding_id"] for f in v.findings}
+    undecided = [fid for fid, r in v.d["findings"].items() if fid in pool and r.get("gate") and r.get("claim") is None]
     if len(v.d["findings"]) < len(v.findings) or undecided or "dedup" not in v.d:
         raise NeedsInput(f"{v.name}: not fully assessed; run `rmeval judge`")
     apply_review_and_credit(v, review)
     v.save()
-    recs = {f["finding_id"]: v.rec(f["finding_id"]) for f in v.findings}
+    recs_all = {f["finding_id"]: v.rec(f["finding_id"]) for f in v.findings}
+    recs = {fid: r for fid, r in recs_all.items() if fid in pool}  # precision is measured on the judged pool
     audit = v.replays.get("audit", {})
     false_proven = sorted(fid for fid, a in audit.items() if a.get("result") == "failed")
     n = len(v.findings)
-    denom = n + len(false_proven)  # a false Proven counts twice
+    factor = n / len(pool) if pool else 1.0  # sampled baselines: counts are estimates scaled to all findings
+    denom = len(pool) + len(false_proven)  # a false Proven counts twice
 
     credited = [fid for fid, r in recs.items() if r.get("credited")]
     groups = Counter(r["evidence"]["group"] for r in recs.values() if r.get("credited"))
@@ -113,14 +117,18 @@ def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: s
     def pct(k):
         return None if k is None or not denom else round(k / denom, 3)
 
+    def est(x):
+        return None if x is None else (round(x * factor, 1) if sample else x)
+
     precision = {
         "findings": n, "false_proven": len(false_proven), "denominator": denom,
-        "credited": len(credited), "credited_by": dict(groups), "worth_fixing": len(worth),
+        "sampled": {"judged": len(pool), "of": n, "seed": sample["seed"]} if sample else None,
+        "credited": est(len(credited)), "credited_by": dict(groups), "worth_fixing": est(len(worth)),
         "raw": pct(len(credited)), "raw_ci": wilson(len(credited), denom),
-        "corrected": pct(corrected), "corrected_count": corrected,
+        "corrected": pct(corrected), "corrected_count": est(corrected),
         "evidence_only": pct(groups.get("mechanical", 0)),
         "worth_fixing_raw": pct(len(worth)), "worth_fixing_corrected": pct(worth_corrected),
-        "worth_fixing_corrected_count": worth_corrected,
+        "worth_fixing_corrected_count": est(worth_corrected),
         "headline": pct(corrected) if corrected is not None else pct(groups.get("mechanical", 0)),
         "headline_basis": "leniency-corrected" if corrected is not None else "mechanical evidence only (judges uncalibrated)",
     }
@@ -130,7 +138,7 @@ def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: s
     bugs = []
     for b in v.key["bugs"]:
         ms = [m for m in v.d["matches"].values() if m["bug_id"] == b["id"] and m.get("final_same_bug")
-              and recs[m["finding_id"]].get("gate") and recs[m["finding_id"]].get("final_claim") != "false"]
+              and recs_all[m["finding_id"]].get("gate") and recs_all[m["finding_id"]].get("final_claim") != "false"]
         found = bool(ms)
         hits = [v.by_id[m["finding_id"]] for m in ms]
         by = "replay" if any(m["final_by"] == "replay:differential" for m in ms) else (ms[0]["final_by"] if ms else None)
@@ -156,6 +164,8 @@ def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: s
     # failures, worst first
     false_alarms = []
     for f in v.findings:
+        if f["finding_id"] not in pool:
+            continue
         r = recs[f["finding_id"]]
         if r.get("credited") or r.get("duplicate_of") or not r.get("gate"):
             continue
@@ -166,12 +176,12 @@ def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: s
         "missed_known_bugs": [b for b in bugs if not b["found"]],
         "false_proven": [{**_brief(v.by_id[fid], recs[fid], v), "audit": audit[fid]["why"]} for fid in false_proven],
         "false_alarms": false_alarms,
-        "unverified": [_brief(f, recs[f["finding_id"]], v) for f in v.findings
-                       if recs[f["finding_id"]].get("gate") and recs[f["finding_id"]].get("final_claim") == "unknown"],
-        "vague": [_brief(f, recs[f["finding_id"]], v) for f in v.findings if not recs[f["finding_id"]].get("gate")],
-        "duplicates": [_brief(f, recs[f["finding_id"]], v) for f in v.findings if recs[f["finding_id"]].get("duplicate_of")],
-        "discarded_real_bugs": [_brief(f, recs[f["finding_id"]], v) for f in v.findings
-                                if v.is_rm and label(f) == "Disproven" and recs[f["finding_id"]].get("credited")],
+        "unverified": [_brief(f, recs_all[f["finding_id"]], v) for f in v.findings if f["finding_id"] in pool
+                       and recs_all[f["finding_id"]].get("gate") and recs_all[f["finding_id"]].get("final_claim") == "unknown"],
+        "vague": [_brief(f, recs_all[f["finding_id"]], v) for f in v.findings if not recs_all[f["finding_id"]].get("gate")],
+        "duplicates": [_brief(f, recs_all[f["finding_id"]], v) for f in v.findings if recs_all[f["finding_id"]].get("duplicate_of")],
+        "discarded_real_bugs": [_brief(f, recs_all[f["finding_id"]], v) for f in v.findings
+                                if v.is_rm and label(f) == "Disproven" and recs_all[f["finding_id"]].get("credited")],
     }
     audits = Counter(a.get("result") for a in audit.values())
     out = {"variant": v.name, "known_bugs": known, "precision": precision, "failures": failures,
