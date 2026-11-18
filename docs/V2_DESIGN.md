@@ -1,227 +1,239 @@
-# rmeval v2: flaws in v1 and the upgrade design
+# rmeval v2: an adversarial evaluation of RepoMedic
 
 Status: proposed (2026-11-17). Nothing here is built yet.
 
-## Goal
+## Purpose
 
-The eval exists to track progress on RepoMedic's bug finding. A good score should:
-- **go up only when RepoMedic actually gets better**, and not because a judge was lenient, a run got lucky, or the
-  model remembered the fix;
-- **be sensitive enough** to show a real improvement of a modest size;
-- **cost little effort to run**, so it actually gets run on every meaningful RepoMedic change.
+rmeval exists to give an **honest, hard-to-please** measure of RepoMedic's bug finding on any repository. A
+generous eval is worse than none: it hides weaknesses, rewards the wrong changes and makes the project look better
+than it is. rmeval is RepoMedic's opponent, not its coach.
 
-The v1 harness gets the *order of events* right: the key is written after the run, it is locked, everything is
-committed, and RepoMedic is treated as a black box. It falls short on validity, statistical power and cost. The first
-real case (signalrcore 1.0.2) showed this.
+It is general: nothing in it is tuned to a particular repository, language or set of bugs. The first case run on it
+(signalrcore 1.0.2) is used below only as evidence of where v1 is weak.
 
-## What signalrcore taught us
+## The stance: rules every part of rmeval follows
 
-| Observation | Number |
-|---|---|
-| Known bugs found | 8 of 10 (95% interval about 49–94%) |
-| Judges accepted planted false claims (decoys) | **4 of 8** |
-| Precision, any real defect (RepoMedic / plain prompt) | 100% / 92%: no real spread between the two |
-| Sonnet and Opus triage votes disagreed | 4 of 46 |
-| Findings "fixed" when replayed on the latest code | 28 of 56 replays |
-| Human spot-check done | 0 of 30 |
+1. **RepoMedic must earn every credit.** A finding is credited only with evidence. Missing evidence, an "unsure",
+   a judge disagreement, a vague claim or a broken experiment all count **against** RepoMedic, never as neutral.
+2. **Check its claims instead of trusting them.**
+   - Labels: re-run its proofs and test whether its "Proven" labels are true.
+   - Coverage: count functions with rmeval's own independent inventory, not RepoMedic's.
+   - Experiments: check that each experiment really exercises the code it claims to.
+3. **When in doubt, judge harshly.**
+   - Judges argue the case against the finding.
+   - A finding is real only if **every** vote says real; one "not real" is enough to deny credit.
+   - The judges' own error rate is measured and charged against RepoMedic's score, not in its favor.
+4. **Compare against the strongest cheap alternative, not a strawman.** If a plain Claude Code session, asked to
+   find the bugs in a repository, does as well as RepoMedic, the eval must show that.
+5. **Rules are fixed before results are seen.**
+   - Rules and thresholds can't change after looking at a score.
+   - Any change to the eval applies to every case, past and future.
+   - Changing a rule bumps the **eval version**, and scores are compared only within one eval version.
+6. **No tuning on the test.** Holdout cases are never inspected for misses. A case that has been used to tune
+   RepoMedic becomes a `dev` case for good.
+7. **Report RepoMedic's failures first.** The scoreboard leads with misses, false alarms, broken proofs and
+   unsupported labels. It shows the most conservative numbers, with intervals. No single flattering percentage.
 
-## Flaws, ranked by how much they distort the score
+## How v1 breaks these rules
 
-### A. The ground truth can be wrong
+### Leniency built into the scoring
 
-**F1. Replay-matching isn't differential (confirmed in `replay.py`).** A finding is matched to a known bug when its
-experiment passes on the fix commit's tree. That tree also contains every commit between the release and the fix, so
-an *earlier* fix, or an unrelated refactor, can flip the result. A replay "match" is supposed to be proof, so a false
-one is the worst kind of error.
-→ Replay against the fix commit's **parent** *and* the fix commit. It's the same bug only if the finding is
-`still_buggy` at the parent and `fixed` at the fix.
+**L1. "Unsure" is left out of the precision instead of counted against RepoMedic** (`score.py`: real ÷ judged).
+A finding the judges couldn't agree on helps RepoMedic, because it shrinks the denominator.
+→ Unsure counts as **not credited**. Precision is credited ÷ **all** findings.
 
-**F2. "Fixed in latest" is treated as proof of a real bug.** "Latest" is many releases later. A behavior can change
-because of a redesign, an API change or a new default, not only because of a bug fix. 28 findings count as real on
-this evidence.
-→ **Bisect** to the commit that flipped the behavior (about log₂ n replays on exported trees). Then ask the key judge
-whether *that commit* was a bug fix. The result reads "fixed later by commit X, which fixed a bug". Without a
-bisected commit, it's only a hint and doesn't count as proof.
+**L2. Disagreeing votes make the finding "unsure".** That gives the same benefit as L1.
+→ Unanimity is required for "real". Any "not real" vote denies credit, and so does any vote below a fixed severity
+for "worth fixing".
 
-**F3. The key comes from one vote by one model, and no person checks it.** Every number depends on the key. It's
-small: 10 bugs plus 13 rule-excluded commits for signalrcore.
-→ Key judge gets two votes. **Before scoring, a person reviews the key**, which takes about 10 minutes for this size.
-This is the most valuable human time in the whole eval. The reviewer looks only at the key, never the results.
+**L3. Vague findings can still be credited.** A finding with no concrete trigger, or a claim that would apply to
+almost any code, can match a known bug when the judge reads it generously.
+→ A **specificity gate** runs before anything else. A finding must name a concrete trigger (an input or call
+sequence) and a concrete wrong behavior. If not, it's uncredited and counted as noise.
 
-**F4. One bug per fix commit.** A commit that fixes two bugs counts as one, and recall loses a bug.
-→ Allow the key to list several bugs per commit, each with its own functions and wrong behavior.
+**L4. Credit for being near the bug.** The match judge sees the known bug plus the finding and asks "same bug?".
+A finding in the right function with a different cause can still get through.
+→ A match needs **mechanical evidence**: differential replay (L5). Without an executed experiment, a strict match
+judge must name the shared root cause **and** the shared trigger. A finding merely in the same function is a miss,
+and the report says "wrong cause in the right place".
 
-### B. The judges are too lenient, and we measure that badly
+**L5. Replay matches aren't differential** (`replay.py` only replays on the fix commit's tree). That tree includes
+every earlier commit, so another fix or a refactor can make the experiment pass.
+→ Replay on the fix commit's **parent** and on the fix. It matches only if the experiment fails on the parent and
+passes on the fix.
 
-**F5. Judges grade the code, not the claim.** 4 of 8 decoys were accepted. When a judge sees a real problem near a
-false claim, it says "real".
-→ **Claim first.** Triage becomes two separate questions:
-1. *Is the claim true?* Does the stated trigger produce the stated behavior?
-   - For findings RepoMedic **executed** (most of them), the sandbox has already **observed** the answer. Use that
-     result and ask no judge.
-   - Only unexecuted findings go to a judge, and that judge sees only the claim and the code, then answers
-     yes / no / can't tell.
-2. *Given that it's true, is it a defect, and how severe?* This is the only question left to the triage judges.
+**L6. "Fixed in the latest code" is credited as a real bug.** A redesign or a changed default can flip the result.
+→ **Bisect** to the commit that flipped it. Credit it only if the key judge, seeing that commit alone, says it's a
+bug fix. Otherwise it gives no credit.
 
-**F6. The decoys themselves are flawed.** Swapping expected and actual produced sentences that describe correct
-behavior as if it were a bug ("lock is released … so later calls work normally"). Some decoys are easy to spot, and
-others are ambiguous. Also, decoys only test whether judges reject false claims, never whether they accept true ones.
-→ A **calibration set** with three kinds of items, built mechanically where possible:
-- **false claims:** the exact trigger, but a stated "actual" that the sandbox showed does *not* happen;
-- **true but harmless:** observed behavior that is plainly intended (from docstrings and tests), to check severity;
-- **positive controls:** findings already confirmed by differential replay as known bugs.
+**L7. Proven\* counts toward "found".** PROVEN\* is RepoMedic's provisional label for a weak oracle check
+(DECISIONS D60).
+→ Don't treat RepoMedic's labels as evidence at all (L8). Report Proven\* separately, with its own audited
+error rate.
 
-The scoreboard reports the false-accept rate *and* the true-accept rate, and uses them to correct the judged
-precision.
+### Not checking RepoMedic's own claims
 
-**F7. The two votes aren't independent.** Sonnet and Opus disagreed on only 4 of 46 findings. They are the same model
-family, and other providers cost money, so they're off the table.
-→ Rely less on judges (the F5 claim check), and make the two votes *argue*:
-- one judge prosecutes and one defends, each with its own prompt;
-- they keep the rule that both must agree on real versus not real.
+**L8. Labels aren't audited.** "Proven" is RepoMedic's word. The eval reports it, but never checks that it's true.
+→ A **proof audit** of every Proven finding, all mechanical:
+- re-run the experiment several times on the scanned release; it must fail the same way every time, otherwise it's
+  flaky;
+- re-run it on a tree where the target function is replaced by a stub that does the right thing; the experiment
+  must pass there, otherwise it doesn't test the function;
+- check the experiment calls the function under test and doesn't patch or replace it.
 
-The human check (F18) is what anchors the judged numbers.
+Report the **false-Proven rate**. A wrong Proven label counts double against RepoMedic, because it's a confident
+false claim.
 
-**F8. Model aliases drift.** `--model sonnet` points at whatever the newest Sonnet is, so scores from different
-months aren't comparable.
-→ Record the resolved model ID on every call. Hash the judge configuration (prompts, schemas, models) into a
-**judge version**. Only compare scores that used the same judge version, and say so whenever they didn't.
+**L9. RepoMedic sets the scale it's scored on.** Inventory, coverage and the key's function mapping all come from
+`repomedic index`. If RepoMedic's inventory misses functions, they disappear from both the coverage count and the
+key.
+→ rmeval gets its **own inventory**, built with a separate parser setup and never with RepoMedic's code. Coverage
+is measured against rmeval's count. A known bug in a function RepoMedic never listed is a miss, with the reason
+"not inventoried".
 
-### C. Too little statistical power to track progress
+**L10. Duplicates add to the count.** Several findings with one root cause count as several real defects.
+→ Group findings by root cause and credit each **unique** defect once. Duplicates beyond the first count as noise
+in the precision.
 
-**F9. One case with 10 known bugs.** The 95% interval on 8 of 10 is about 49–94%. Only a change of around 30 points
-or more would be visible. We need **about 80–120 known bugs** to see a 10–15 point improvement.
-→ Build a **suite** of about 8–12 cases. Report pooled numbers with Wilson intervals. When comparing two RepoMedic
-versions, compare them **bug by bug**: which bugs A found and B didn't, and the reverse. That's far more sensitive
-than comparing two percentages.
+### Lenient or unreliable judges
 
-**F10. There's no held-back set.** signalrcore is now a practice case, and nothing enforces that.
-→ Each case in the suite manifest gets a split: `dev` or `holdout`.
-- `dev` cases are open: you can look at misses and tune RepoMedic.
-- `holdout` cases run only at milestones, and only the summary numbers are shown.
+**L11. Judges grade the code, not the claim.** In the first case they accepted 4 of 8 planted false claims.
+→ **Claim first, mechanically wherever possible:**
+- **Executed finding:** the sandbox observation decides whether the claim is true, with no judge. If the
+  experiment never ran, the claim is unverified.
+- **Unexecuted finding:** a judge with the claim and the code asks only "does this trigger produce this behavior?"
+  Anything except a clear "yes" is uncredited.
 
-**F11. Run-to-run randomness isn't measured.** One run per case stops cherry-picking, but it doesn't tell us how much
-two honest runs differ.
-→ Decide the number of runs per case (k) *before* running. Every run counts, and the scoreboard reports the mean and
-the spread. k=2 is enough to see how much results vary.
+The defect-and-severity question comes only after the claim is established.
 
-**F12. There's no record over time.** Nothing compares RepoMedic commit A with commit B on the same cases.
-→ An **append-only ledger**, one line per (case, RepoMedic commit, run, judge version). Add `rmeval compare A B` for
-the per-bug comparison and the change in precision.
+**L12. Weak calibration.** The decoys came from swapping expected and actual. Some came out as nonsense, and none
+test whether the judges accept true claims.
+→ A **calibration set** built mechanically where possible:
+- false claims the sandbox showed don't happen;
+- true but intended behavior (from docstrings and tests);
+- known bugs already confirmed by differential replay, as positive controls.
 
-**F13. Cost isn't measured.** RepoMedic makes many more calls than the plain prompt, so we can't say whether it is
-better or only more expensive.
-→ Record the calls, tokens and time of every run, from `claude -p` JSON usage. Report **cost per worth-fixing
-finding**.
+The measured rate of accepting false claims is **subtracted** from the judged precision, and its upper confidence
+bound is used, so judge leniency lowers RepoMedic's score.
 
-**F14. Recall is measured only on bugs that were fixed.** That's few bugs per repo, and they're skewed toward bugs
-that someone noticed.
-→ Add **synthetic bugs** as a second, separately reported recall number:
-- inject realistic mutations into a clean release: off-by-one, a flipped comparison, a dropped None check, a
-  swapped argument, a missing `await` or lock;
-- many per repo, with exact ground truth, and the model can't have seen them before.
+**L13. The two votes are closely correlated.** Two models from the same family rarely disagree, and other
+providers cost money.
+→ Rely on mechanical evidence first. Judges vote separately with prosecutor prompts ("find the reason this isn't a
+real, worth-fixing defect"). The human review (L19) anchors the rest.
 
-It never replaces the fixed-bug number, because synthetic bugs are easier and look different from real ones.
+**L14. Model aliases drift** (`--model sonnet`).
+→ Record the resolved model ID on every call. Pin the judge configuration into the eval version (rule 5).
 
-### D. Contamination
+### Too weak to show progress, or the lack of it
 
-**F15. The model may remember the fixes.** signalrcore is public, and its fixes may predate the model's training
-cutoff.
-→ Run a **memory probe** per case: with no code, ask the model what bugs were fixed in version X, and give it the
-start of a fix diff to complete. Flag a case "possibly memorized" when the probe recalls specifics. Prefer cases whose
-fixes come after the model's training cutoff. Synthetic bugs (F14) can't be memorized.
+**L15. Too few bugs.** One case with 10 known bugs can't show anything smaller than a change of around 30 points.
+→ A **suite** of 8–12 cases across languages and repo sizes, with roughly 100 known bugs:
+- pooled numbers with Wilson intervals;
+- version comparisons done **bug by bug**: which bugs one version found that the other didn't, and the reverse;
+- a "regressions" list: bugs the previous version found and this one missed.
 
-### E. The comparison with a plain prompt isn't fair
+**L16. No held-back set.**
+→ The manifest marks each case `dev` or `holdout`:
+- holdout cases run only at milestones and show summary numbers only;
+- once a holdout case's misses are inspected, it becomes `dev` for good;
+- cases are rotated in from fresh repos.
 
-**F16. The baseline isn't budget-matched.** It makes one call per file, while RepoMedic makes one or more calls per
-function. The row "proven by running code: 34 vs 0" is true by construction, so it says nothing.
-→ Two baselines:
-- **plain per-file** (the current one);
-- **plain with a matched budget**: per function, with about the same number of calls and tokens as RepoMedic.
+**L17. Run-to-run randomness is unmeasured.**
+→ The number of runs per case (k ≥ 2) is decided in advance. Every run counts. The score reports the **worst**
+run alongside the mean.
 
-Report cost for both, and drop the rows that are true by construction.
+**L18. Cost is ignored.**
+→ Record the calls, tokens and time of every run. Report **cost per credited, worth-fixing defect**.
 
-**F17. Duplicate findings aren't merged.** Several findings can share one root cause. Each counts as a separate real
-defect, which inflates the count and the precision, more so for the tool that reports more.
-→ Group findings by root cause: same function and same cause, decided by a judge with a fixed rubric. Count **unique
-defects**.
+**L19. No human check has actually happened.** The spot-check is raw JSON, and nobody has filled it in.
+→ A **blind review tool** (`rmeval review`):
+- the reviewer gives their own verdict first, then sees the judges' verdict;
+- the sample includes every disagreement and every finding that was credited as significant;
+- a key review comes before scoring;
+- agreement is reported with a chance-corrected statistic (Cohen's kappa).
 
-### F. Running it
+If the review is incomplete, the scoreboard says **"unreviewed"** at the top.
 
-**F18. Nobody has done the spot-check.** It's 30 raw JSON entries with nowhere easy to do them.
-→ A small **review tool**, a local page started with `rmeval review`:
-- **blind:** the reviewer gives their own verdict first, and only then sees the judges' verdict;
-- **stratified sample:** every item where the judges disagreed, some "significant" items, some ordinary ones;
-- reports agreement with a chance-corrected statistic (Cohen's kappa), not raw agreement;
-- the target is about 15 minutes per case.
+**L20. The plain-prompt comparison is a strawman.** It's one call per file, while RepoMedic gets far more
+calls, and it reports rows that RepoMedic wins by construction ("proven by running code 34 vs 0").
+→ Three baselines, all scored by the exact same rules:
+- **plain prompt** per file;
+- **plain prompt, budget-matched** to RepoMedic's calls and tokens;
+- **agentic**: Claude Code (`claude -p` with read-only tools) pointed at the repo and asked to find the bugs.
 
-**F19.** `history/`, `trees/` and `target/` stay on disk forever. → `rmeval clean`.
+RepoMedic must beat the **best** of them on credited defects per unit of cost, or the scoreboard says it doesn't.
+Remove the rows that are true by construction.
 
-## v2 design
+**L21. Recall comes only from bugs that were fixed.** That's few per repo, and skewed toward bugs someone noticed.
+→ Add **synthetic bugs**: realistic mutations injected into clean code, with exact ground truth and no chance of
+memorization. They're reported as a second recall number, never mixed with real-bug recall.
+
+**L22. Contamination.** The model may remember public fixes.
+→ Run a **memory probe** per case (recall the fixes with no code). Cases the model clearly remembers are flagged,
+and suite numbers are reported with and without them. Prefer fixes from after the model's training cutoff.
+
+**L23. Single-bug key and single-vote key.** Commits that fix several bugs are merged, and one judge writes the key.
+→ Multiple bugs per commit, two key votes and a human key review before lock. If the key is wrong, everything
+built on it is wrong.
+
+## v2 pipeline
 
 ```
-suite.toml ──► per case: init ─► run ×k ─► baselines ─► key (2 votes) ─► person reviews key ─► lock
-                                                                                                │
-   ledger.jsonl ◄── score ◄── person reviews sample ◄── triage: defect? severity? ◄── claim check ◄─┘
-       │                                                                (sandbox first; judge only if unexecuted)
-       └──► rmeval compare <RepoMedic A> <RepoMedic B>   (per-bug pairs, intervals, cost)
+suite manifest (eval version, dev/holdout, k, budgets)  — fixed before any run
+      │
+per case: independent inventory ─► RepoMedic run ×k ─► baselines (plain, budget-matched, agentic)
+      │
+      ├─► key: 2 votes + human review ─► lock
+      ▼
+for each finding (RepoMedic and baselines alike):
+  specificity gate ─► claim check (sandbox first) ─► proof audit (RepoMedic's Proven labels)
+     ─► match (differential replay; strict judge only if unexecuted)
+     ─► defect? severity? (unanimous prosecutor votes) ─► group duplicates
+      │
+calibration set ─► leniency correction       blind human review ─► kappa / "unreviewed" banner
+      │
+ledger (append-only) ─► scoreboard (failures first, conservative numbers, intervals) ─► compare A B
 ```
 
-Ground-truth evidence, strongest first:
-1. **differential replay**: buggy at the fix's parent, fixed at the fix;
-2. **bisected later fix**: the commit that flipped the behavior, judged to be a bug fix;
-3. **observed in the sandbox**: proves the claim is true, but not that it's a defect;
-4. **judges**, corrected using the calibration set;
-5. **person**: key review and blind sample review.
+## Scoreboard: what it leads with
 
-The headline metrics stay few and hard to game:
-
-| Metric | Why it counts |
-|---|---|
-| **Known-bug recall** (pooled, with interval, per-bug comparison against the previous version) | The main progress number |
-| **Synthetic-bug recall** (shown separately) | Large sample, can't be memorized |
-| **Verified precision**: share of findings that are true *and* a defect, using evidence 1–3 only | No judge leniency |
-| **Worth-fixing precision**, corrected by calibration, with interval | What a user experiences |
-| **Unique defects per scan**, **cost per worth-fixing finding** | Is it better, or only more expensive? |
-| Against the budget-matched plain prompt | Is the method worth it? |
-
-The rules that stay the same: RepoMedic stays a black box; the key is written after the run and locked before
-scoring; every step is committed; one honest set of runs per case, decided in advance; every decision recorded with
-its prompt hash.
+1. **Failures:** missed known bugs with reasons, false alarms, false-Proven labels, flaky proofs, uncredited
+   findings (vague, unverified, unsure).
+2. **Credited known-bug recall** (pooled, interval, against the previous version: gained and lost bugs).
+3. **Credited precision**: credited unique defects ÷ all findings, with the judge leniency charged against it.
+4. **Worth-fixing precision**, computed the same way.
+5. **Against the best baseline**: credited defects, false alarms and cost.
+6. Synthetic-bug recall and contamination flags.
+7. Cost per credited worth-fixing defect, and the worst run.
 
 ## Phases
 
-**Phase 1: fix the measuring.** No new scans; re-score signalrcore.
-- differential replay (F1);
-- claim check from the sandbox first (F5);
-- calibration set (F6);
-- pinned judge version (F8);
-- merge duplicates (F17);
-- key review and the blind review tool (F3, F18);
-- multiple bugs per commit (F4);
-- bisect for later fixes (F2).
+**Phase 1: make the scoring tough.** Rescoring existing cases is enough. No new scans.
+- L1–L7: no credit without evidence; differential replay; bisect;
+- L9: independent inventory;
+- L10: duplicates;
+- L11–L12: claim-first checking and calibration;
+- L14: pinning;
+- the eval version and a failures-first scoreboard.
 
-The check that phase 1 worked: decoy acceptance drops close to 0, positive controls are still accepted, and
-signalrcore's scoreboard changes in ways we can explain.
+It worked if: the calibration set's false claims are almost never credited, positive controls still are, and every
+credited finding can be traced to evidence.
 
-**Phase 2: enough power to track progress.**
-- suite manifest with dev/holdout split (F9, F10);
-- ledger and `compare` (F12);
-- cost tracking (F13);
-- k runs per case (F11);
-- 8–12 cases, chosen with the other chat;
-- `clean` (F19).
+**Phase 2: audit RepoMedic and get a real human check.**
+- L8: proof audit;
+- L19: review tool and key review;
+- L23: multi-bug key, two votes;
+- L20: the agentic and budget-matched baselines.
 
-**Phase 3: breadth and fairness.**
-- synthetic bug injection (F14);
-- memory probes (F15);
-- budget-matched baseline (F16).
+**Phase 3: enough power and breadth to track progress honestly.**
+- L15–L18: suite, holdout, k runs, cost, ledger, `compare`;
+- L21: synthetic bugs;
+- L22: memory probes.
 
 ## Decisions for the owner
 
-1. **Where results live.** Case workspaces and the ledger in a separate private repo (`repomedic-eval-results`), or
-   local only?
-2. **Synthetic bugs.** Include them as a second recall number, or keep the eval to fixes from real history only?
-3. **Human time per case.** About 10 minutes for key review and about 15 minutes for the sample review. Is that OK?
-4. **Usage budget.** Runs per case (k) and suite size. A 10-case suite with k=2 is about 20 scans of around an hour
-   each, plus judging, so it spreads over several days of subscription usage limits.
+1. **Where results live:** a separate private repo (`repomedic-eval-results`), or local only.
+2. **Synthetic bugs** as a second recall number: yes or no.
+3. **Human time:** about 10 minutes of key review and 15 minutes of blind review per case.
+4. **Usage budget:** k runs per case, suite size, and the agentic baseline. These all spend subscription usage, so a
+   full suite pass takes several days of usage limits.
