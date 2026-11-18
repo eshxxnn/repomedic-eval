@@ -102,3 +102,10 @@ def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None 
     gitops.ws_commit(ws, f"[rmeval] results of run {i} ({run_id}) saved (before any answer key exists)", ["run_log.json", rel])
     return {"run_id": run_id, "status": status, "saved": True, "run_index": i, "counts": {
         k: manifest.get(k) for k in ("completed_units", "failed_units", "findings_total", "findings_by_status")}}
+
+
+def run_commit(ws: Path, run: int = 1) -> str | None:
+    """The RepoMedic commit that produced a saved run (replays must use the same code that wrote the experiment)."""
+    log = read_json(ws / "run_log.json") if (ws / "run_log.json").exists() else {}
+    done = [a for a in log.get("attempts", []) if a.get("status") == "completed" and a.get("run_index", 1) == run]
+    return ((done[-1].get("repomedic") or {}).get("commit")) if done else None

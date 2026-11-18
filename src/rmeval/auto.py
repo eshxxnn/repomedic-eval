@@ -56,7 +56,7 @@ def _retry(fn, waiter: Waiter):
 
 def auto(ws: Path, rm, judges, *, model: str = "sonnet", fake_run: bool = False, use_replay: bool = True,
          baseline_call=None, baselines: tuple[str, ...] = (), agent_runner=None,
-         probe_call=None, calibration: bool = True, allow_unreviewed_key: bool = False,
+         probe_call=None, calibration: bool = True, allow_unreviewed_key: bool = False, replay_rm=None,
          poll_minutes: float = 20, max_wait_hours: float = 8, sleep=time.sleep, log=print) -> dict:
     judges = judges if isinstance(judges, list) else [judges]
     waiter = Waiter(poll_minutes, max_wait_hours, sleep, log)
@@ -125,7 +125,7 @@ def auto(ws: Path, rm, judges, *, model: str = "sonnet", fake_run: bool = False,
     if use_replay:
         for i in range(1, case.runs + 1):
             log(f"[replay run {i}] differential fix replays, proof audit, latest, bisect")
-            replay_all(ws, rm, run=i, log=log)
+            replay_all(ws, replay_rm(i) if replay_rm else rm, run=i, log=log)
 
     # 6. assessment, 7. calibration
     for name in variant_names(ws):

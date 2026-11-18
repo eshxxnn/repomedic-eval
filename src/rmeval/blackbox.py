@@ -22,14 +22,21 @@ class BlackBoxError(RuntimeError):
     pass
 
 
+def cache_root() -> Path:
+    return Path(os.environ.get("RMEVAL_CACHE") or (Path.home() / ".cache" / "rmeval"))
+
+
 @dataclass
 class RepoMedic:
     cmd: list[str]  # how to invoke the `repomedic` CLI
     project: Path | None  # its checkout, if known (to record the exact commit that was evaluated)
+    pinned: str | None = None  # the commit actually run (a clean export), when pinned
 
     @classmethod
-    def locate(cls, project: Path | None = None) -> "RepoMedic":
-        """RMEVAL_REPOMEDIC_CMD (a full command) wins; else `uv run --project <checkout> repomedic`."""
+    def locate(cls, project: Path | None = None, commit: str | None = None, pinned: bool = True) -> "RepoMedic":
+        """RMEVAL_REPOMEDIC_CMD (a full command) wins. Otherwise RepoMedic is run from a CLEAN EXPORT of one commit
+        (default: the checkout's HEAD), never from its working folder, so edits in progress can't break or silently
+        change an evaluation. `pinned=False` runs the working folder as-is (recorded as dirty if it is)."""
         override = os.environ.get("RMEVAL_REPOMEDIC_CMD")
         if override:
             return cls(shlex.split(override, posix=os.name != "nt"), project)
@@ -39,7 +46,22 @@ class RepoMedic:
         uv = os.environ.get("RMEVAL_UV") or shutil.which("uv")
         if not uv:
             raise BlackBoxError("uv not found; set RMEVAL_UV to its full path")
-        return cls([uv, "run", "--quiet", "--project", str(project), "repomedic"], project)
+        run_from, sha = project, None
+        if pinned and (project / ".git").exists():
+            from . import gitops
+
+            try:
+                sha = gitops.rev(project, commit or "HEAD")
+            except gitops.GitError as e:
+                raise BlackBoxError(f"RepoMedic commit {commit or 'HEAD'} not found: {e}") from e
+            run_from = cache_root() / f"repomedic-{sha[:12]}"
+            if not (run_from / "pyproject.toml").is_file():
+                tmp = run_from.with_name(run_from.name + ".partial")
+                shutil.rmtree(tmp, ignore_errors=True)
+                gitops.export_tree(project, sha, tmp)
+                shutil.rmtree(run_from, ignore_errors=True)
+                tmp.rename(run_from)
+        return cls([uv, "run", "--quiet", "--project", str(run_from), "repomedic"], project, sha)
 
     @staticmethod
     def _env() -> dict[str, str]:
@@ -79,6 +101,8 @@ class RepoMedic:
 
     def version(self) -> dict:
         """The exact RepoMedic code under test (commit + whether it had uncommitted changes)."""
+        if self.pinned:
+            return {"commit": self.pinned, "dirty": False, "pinned": True}
         if not self.project or not (self.project / ".git").exists():
             return {"commit": None, "dirty": None}
         sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.project, capture_output=True, text=True).stdout.strip()

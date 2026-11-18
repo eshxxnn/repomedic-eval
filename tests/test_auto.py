@@ -165,6 +165,8 @@ def test_auto_stops_for_key_review_then_scores_with_mechanical_evidence(tmp_path
     slept = []
     out = auto(ws, stub, [a, b], fake_run=True, sleep=slept.append, poll_minutes=1, log=lambda *_: None)
     assert out == {"status": "needs_key_review"} and slept == [60]
+    rmv = read_json(ws / "run_log.json")["attempts"][0]["repomedic"]
+    assert rmv["pinned"] is True and rmv["dirty"] is False  # run from a clean export of a commit, never a working folder
     assert not (ws / "key.json").exists() or not read_json(ws / "key.json").get("locked_at")
 
     answers = iter(["y", "n"])  # the person agrees the fix commit is a bug fix; the docs commit isn't

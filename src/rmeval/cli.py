@@ -36,12 +36,26 @@ JUDGE_OPT = typer.Option("sonnet", help="First judge model (also writes the key 
 SECOND_OPT = typer.Option("opus", help="Second, independent judge ('none' for a single vote; not recommended).")
 
 
-def _rm(path: Path | None) -> RepoMedic:
+def _rm(path: Path | None, commit: str | None = None) -> RepoMedic:
+    """RepoMedic from a clean export of one commit (HEAD by default), never its working folder."""
     try:
-        return RepoMedic.locate(path)
+        return RepoMedic.locate(path, commit=commit)
     except BlackBoxError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
+
+
+def _replay_rm(ws: Path, path: Path | None):
+    """Replays use the exact RepoMedic commit that produced each run."""
+    from .runner import run_commit
+
+    cache: dict[int, RepoMedic] = {}
+
+    def get(i: int) -> RepoMedic:
+        if i not in cache:
+            cache[i] = _rm(path, run_commit(ws, i))
+        return cache[i]
+    return get
 
 
 def _fail(e, code: int = 1):
@@ -265,10 +279,10 @@ def replay(ws: Path = typer.Argument(...), repomedic: Path | None = RM_OPT) -> N
     from .workspace import load_case
 
     w = ws.resolve()
-    rm = _rm(repomedic)
+    rms = _replay_rm(w, repomedic)
     try:
         for i in range(1, load_case(w).runs + 1):
-            d = replay_all(w, rm, run=i, log=typer.echo)
+            d = replay_all(w, rms(i), run=i, log=typer.echo)
             typer.echo(f"Run {i}      : {sum(x['differential'] for x in d['fix'].values())} differential matches, "
                        f"{sum(a['result'] == 'failed' for a in d['audit'].values())} failed audits, "
                        f"{sum(b.get('status') == 'found' for b in d['bisect'].values())} bisected later changes")
@@ -391,13 +405,15 @@ def clean(ws: Path = typer.Argument(...)) -> None:
 
 # ------------------------------------------------------------------ unattended
 
-def _auto(ws: Path, rm, js, model, baselines, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours, fake=False):
+def _auto(ws: Path, rm, js, model, baselines, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours, fake=False,
+          repomedic: Path | None = None):
     from .auto import auto as run_auto
 
     base = _judge(model) if ({"baseline", "baseline-matched"} & set(baselines)) else None
     probe = _judge(model)
     return run_auto(ws, rm, js, model=model, fake_run=fake, use_replay=use_replay, baseline_call=base,
                     baselines=tuple(baselines), probe_call=probe, allow_unreviewed_key=allow_unreviewed_key,
+                    replay_rm=_replay_rm(ws, repomedic),
                     poll_minutes=poll_minutes, max_wait_hours=max_wait_hours, log=typer.echo)
 
 
@@ -421,7 +437,7 @@ def auto(ws: Path = typer.Argument(..., help="A workspace made by `rmeval init`.
     bl = [b.strip() for b in baselines.split(",") if b.strip()]
     try:
         s = _auto(ws.resolve(), _rm(repomedic), _judges(judge_model, second_judge_model), model, bl, use_replay,
-                  allow_unreviewed_key, poll_minutes, max_wait_hours, fake)
+                  allow_unreviewed_key, poll_minutes, max_wait_hours, fake, repomedic)
     except (RuntimeError, TimeoutError, GitError, FileExistsError, SandboxDown) as e:
         _fail(e)
     if s["status"] == "needs_key_review":
@@ -467,7 +483,8 @@ def suite_auto(manifest: Path = typer.Argument(...), model: str = typer.Option("
     for c in s["cases"]:
         ws = workspace(s, c)
         typer.echo(f"=== {c['name']} ===")
-        out = _auto(ws, rm, js, model, bl, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours)
+        out = _auto(ws, rm, js, model, bl, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours,
+                    repomedic=repomedic)
         if out["status"] == "needs_key_review":
             waiting.append(c["name"])
     if waiting:

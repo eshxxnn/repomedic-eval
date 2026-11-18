@@ -109,7 +109,10 @@ best of them on known bugs, worth-fixing defects, precision and cost per worth-f
 | Plumbing tests can't pass as results | fake runs are stamped and never written to the ledger |
 
 ## Configuration
-RepoMedic is found at `../repomedic` by default (`--repomedic`, `RMEVAL_REPOMEDIC`, or `RMEVAL_REPOMEDIC_CMD`). If `uv`
+RepoMedic is found at `../repomedic` by default (`--repomedic`, `RMEVAL_REPOMEDIC`, or `RMEVAL_REPOMEDIC_CMD`). rmeval never runs
+RepoMedic from its working folder: it exports a clean copy of a commit into `~/.cache/rmeval/` (or `$RMEVAL_CACHE`) and
+runs that. New scans use the checkout's latest commit; replays use the exact commit that produced the run. Edits in
+progress can't break or silently change an evaluation. If `uv`
 isn't on PATH, set `RMEVAL_UV`; for the Claude CLI, `RMEVAL_CLAUDE_BIN`. Judges and baselines never use an API key:
 they refuse to run unless Claude Code is signed in with a claude.ai subscription.
 
