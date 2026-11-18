@@ -44,6 +44,10 @@ class Case:
     latest_sha: str  # repo HEAD when the workspace was created; used to triage "other" findings
     created_at: str
     notes: list[str] = field(default_factory=list)
+    eval_version: str = "1"
+    runs: int = 1  # RepoMedic runs per case, fixed at init (every run counts)
+    split: str = "dev"  # dev: misses may be inspected; holdout: summary only, never used for tuning
+    kind: str = "history"  # history: known bugs = later fixes; synthetic: injected mutations
 
 
 def load_case(ws: Path) -> Case:
@@ -51,6 +55,52 @@ def load_case(ws: Path) -> Case:
     if not p.is_file():
         raise FileNotFoundError(f"{ws} is not an rmeval workspace (no case.json); run `rmeval init` first")
     return Case(**json.loads(p.read_text(encoding="utf-8")))
+
+
+def save_case(ws: Path, case: Case) -> None:
+    write_json(ws / "case.json", asdict(case))
+
+
+# ---- runs and variants
+# RepoMedic run i keeps its results in results/ (i = 1) or run<i>/results/, and its decisions next to them.
+# Baselines live in baseline/ (plain prompt per file), baseline-matched/ and baseline-agent/.
+
+BASELINES = ("baseline", "baseline-matched", "baseline-agent")
+
+
+def run_dir(ws: Path, i: int) -> Path:
+    return ws if i == 1 else ws / f"run{i}"
+
+
+def results_dir(ws: Path, i: int) -> Path:
+    return run_dir(ws, i) / "results"
+
+
+def variant_names(ws: Path) -> list[str]:
+    case = load_case(ws)
+    names = [f"repomedic#{i}" for i in range(1, case.runs + 1) if (results_dir(ws, i) / "run.json").exists()]
+    names += [b for b in BASELINES if (ws / b / "findings.json").exists()]
+    return names
+
+
+def variant_dir(ws: Path, variant: str) -> Path:
+    if variant.startswith("repomedic"):
+        return run_dir(ws, run_index(variant))
+    return ws / variant
+
+
+def run_index(variant: str) -> int:
+    return int(variant.split("#", 1)[1]) if "#" in variant else 1
+
+
+def own_units(ws: Path) -> dict:
+    """rmeval's independent inventory of the scanned release (units.json), built on first use."""
+    p = ws / "units.json"
+    if not p.exists():
+        from .inventory import build
+
+        write_json(p, build(ws / "target"))
+    return read_json(p)
 
 
 def write_json(path: Path, data) -> None:
@@ -62,47 +112,10 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-RULES_TEMPLATE = """# Evaluation rules: {name}
-
-Written **before** RepoMedic runs and committed, so they can't be bent to fit the results.
-
-- Repository: {repo}
-- Scanned release ("before"): `{before_ref}` ({before_sha})
-- Known bugs come from: non-merge commits after `{before_ref}` up to and including `{until_ref}` ({until_sha})
-
-## What counts as a known bug
-A commit in that range whose message, linked issue or changelog says it **fixes a bug**, AND whose fix
-changes logic **inside a function that already existed** in the scanned release.
-
-Excluded (listed in `key.json` with the reason, never silently dropped):
-docs and comments, typos in strings, new features, refactors, performance-only changes,
-config/build/CI/packaging files, dependency bumps, test-only or flaky-test fixes, and fixes whose
-bug needs several files together to be understood.
-
-## Who writes the key, and when
-- The answer key (`key.json`) is written **after** the RepoMedic run, by someone who has **not seen
-  the results**, from `history/` only.
-- It is locked with `rmeval lock-key` (a commit) **before** anyone compares it with the results.
-- Nobody changes RepoMedic between the run and the scoring.
-
-## What counts as a match
-A RepoMedic finding **in the same function** as a known bug that describes **the same wrong
-behavior**. A nearby line, or a different problem in the same function, is not a match. Matches are
-judged in `matches.json`, one decision per pair, with a short note.
-
-## Scoreboard
-- Known bugs found, out of N; how many of those were **Proven** (and Proven* separately).
-- Known bugs missed, each with the reason (not inventoried / not inspected / no finding / a
-  different finding in that function).
-- Every other finding, triaged against the repository's **latest** version (`{latest_sha}`):
-  `still_present` (real, unfixed), `fixed_later` (real, fixed after the scanned release),
-  `not_a_bug` (false alarm) or `unsure`.
-- Precision: real findings / judged findings, overall and for Proven findings only. False alarms
-  among Proven findings are the strictest number and are reported on their own.
-"""
 
 
-def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | None, indexer) -> tuple[Case, dict]:
+def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | None, indexer, runs: int = 1,
+           split: str = "dev") -> tuple[Case, dict]:
     """Clone, resolve releases, export the old release without history, inventory it, write the
     rules, and commit. `indexer(folder) -> snapshot dict` is RepoMedic's inventory (black box)."""
     ws.mkdir(parents=True, exist_ok=True)
@@ -122,47 +135,57 @@ def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | Non
                      "the commit range is still before..until, but check it makes sense.")
     files = gitops.export_tree(hist, before_sha, target)
 
-    case = Case(name or Path(repo.rstrip("/")).name.removesuffix(".git"), repo, before_ref, until_ref,
-                before_sha, until_sha, latest_sha, utcnow(), notes)
-    write_json(ws / "case.json", asdict(case))
-    (ws / ".gitignore").write_text("\n".join(IGNORED) + "\n", encoding="utf-8")
-    (ws / "rules.md").write_text(RULES_TEMPLATE.format(**asdict(case)), encoding="utf-8")
+    from .version import EVAL_VERSION
 
-    inventory = indexer(target)
+    if split not in ("dev", "holdout"):
+        raise ValueError("split must be dev or holdout")
+    case = Case(name or Path(repo.rstrip("/")).name.removesuffix(".git"), repo, before_ref, until_ref,
+                before_sha, until_sha, latest_sha, utcnow(), notes, EVAL_VERSION, max(1, runs), split, "history")
+    save_case(ws, case)
+    (ws / ".gitignore").write_text("\n".join(IGNORED) + "\n", encoding="utf-8")
+    (ws / "rules.md").write_text(rules_text(case), encoding="utf-8")
+
+    inventory = indexer(target)  # RepoMedic's own view, kept only to explain its coverage
     write_json(ws / "inventory.json", inventory)
+    units = own_units(ws)  # the scale RepoMedic is scored on
 
     gitops.ws_init(ws)
     gitops.ws_commit(ws, f"[rmeval] init: {case.name} @ {before_ref} (rules written before the run)",
-                     [".gitignore", "case.json", "rules.md", "inventory.json"])
-    return case, {"files": files, "functions": len(inventory.get("units", []))}
+                     [".gitignore", "case.json", "rules.md", "inventory.json", "units.json"])
+    return case, {"files": files, "functions": len(units["units"]), "repomedic_units": len(inventory.get("units", []))}
 
 
-def _all_decided(ws: Path) -> bool:
-    m, t = ws / "matches.json", ws / "triage.json"
-    if not (m.exists() and t.exists()):
-        return False
-    return all(p.get("same_bug") in (True, False) for p in read_json(m)["pairs"]) and \
-        all(i.get("verdict") for i in read_json(t)["items"])
+def rules_text(case: Case) -> str:
+    from .version import RULES_V2
 
-
-def _spot_done(ws: Path) -> bool:
-    p = ws / "spotcheck.json"
-    return p.exists() and all(i.get("person_agrees") in (True, False) for i in read_json(p)["items"])
+    return RULES_V2.format(**asdict(case))
 
 
 def step_status(ws: Path) -> list[tuple[str, bool, str]]:
-    """What has been done so far, in order."""
+    """What has been done so far, in order (eval v2)."""
     def committed(p: str) -> bool:
         return (ws / ".git").exists() and gitops.is_committed_and_clean(ws, p)
 
+    case = load_case(ws)
+    runs_done = all((results_dir(ws, i) / "run.json").exists() for i in range(1, case.runs + 1))
+    key = read_json(ws / "key.json") if (ws / "key.json").exists() else {}
+    names = variant_names(ws) if runs_done else []
+
+    def assessed(n: str) -> bool:
+        p = variant_dir(ws, n) / "decisions.json"
+        return p.exists() and "dedup" in read_json(p)
+
+    review = read_json(ws / "review.json") if (ws / "review.json").exists() else None
     steps = [
         ("init: case, rules, inventory", committed("case.json") and committed("rules.md"), "rmeval init"),
-        ("run: RepoMedic results saved", committed("results/run.json"), "rmeval run"),
-        ("key: draft made", (ws / "key.draft.json").exists(), "rmeval draft-key"),
-        ("key: written and locked", committed("key.json"), "rmeval build-key (or write key.json), then rmeval lock-key"),
-        ("replay (optional, needs Docker)", (ws / "replays.json").exists(), "rmeval replay"),
-        ("matches + triage decided", _all_decided(ws), "rmeval judge (or fill matches.json / triage.json)"),
+        (f"runs: {case.runs} RepoMedic run(s) saved", runs_done, "rmeval run (or rmeval auto)"),
+        ("key: written", bool(key), "rmeval draft-key, rmeval build-key"),
+        ("key: reviewed by a person", bool(key.get("reviewed_by_person")) or key.get("reviewed_by_person") is False,
+         "rmeval review-key"),
+        ("key: locked", bool(key.get("locked_at")) and committed("key.json"), "rmeval lock-key"),
+        ("assessed: every variant judged", bool(names) and all(assessed(n) for n in names), "rmeval judge"),
+        ("calibrated", (ws / "calibration.json").exists(), "rmeval judge"),
         ("scored", committed("score.md"), "rmeval score"),
-        ("spot-check by a person", _spot_done(ws), "rmeval spot-check, fill person_agrees, rmeval score"),
+        ("person's blind review", bool(review) and all(i.get("done") for i in review["items"]), "rmeval review, then rmeval score"),
     ]
     return steps

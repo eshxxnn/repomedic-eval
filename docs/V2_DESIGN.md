@@ -1,6 +1,6 @@
 # rmeval v2: an adversarial evaluation of RepoMedic
 
-Status: proposed (2026-11-17). Nothing here is built yet.
+Status: implemented (2026-11-17), eval version 2.0. Phase 1-3 items are all built; see README for usage.
 
 ## Purpose
 

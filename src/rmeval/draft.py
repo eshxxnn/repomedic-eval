@@ -2,7 +2,7 @@
 
 This is an AID for the key-builder, not the key. It never decides what is a bug: it lists all
 commits, flags the ones whose message looks like a fix, and maps each changed line to the function
-it was in, using RepoMedic's own inventory so "same function" means the same thing at scoring time.
+it was in, using rmeval's OWN inventory (never RepoMedic's), so RepoMedic can't shrink the scale it's scored on.
 
 Line numbers in a fix are relative to the commit's PARENT, which can differ from the old release
 (earlier commits may have shifted lines). So each commit's parent version of the changed files is
@@ -12,49 +12,39 @@ inventoried separately, and functions are then matched to the old release by fil
 from __future__ import annotations
 
 import re
-import tempfile
 from pathlib import Path
 
 from . import gitops
-from .blackbox import units_by_name
-from .workspace import load_case, read_json, utcnow, write_json
+from .inventory import TEST_PATH_RE, file_units, innermost
+from .workspace import load_case, own_units, utcnow, write_json
 
 FIX_RE = re.compile(r"\b(fix(e[sd])?|bug(fix)?|crash(es|ing)?|error|exception|incorrect(ly)?|wrong|broken|"
                     r"regression|resolve[sd]?|closes?|fault|mistake|off[- ]by[- ]one)\b|#\d+", re.I)
-TEST_PATH_RE = re.compile(r"(^|/)(tests?|__tests__|spec|specs|testing)/|(^|/)(test_[^/]*|[^/]*_test\.\w+|[^/]*\.(test|spec)\.\w+)$", re.I)
 
 
-def _innermost(units: list[dict], path: str, line: int) -> dict | None:
-    best = None
-    for u in units:
-        if u["source_path"] == path and u["start_line"] <= line <= u["end_line"]:
-            if best is None or (u["end_line"] - u["start_line"]) < (best["end_line"] - best["start_line"]):
-                best = u
-    return best
+def all_runs_saved(ws: Path) -> bool:
+    from .runner import next_run_index
+
+    return gitops.is_committed_and_clean(ws, "results/run.json") and next_run_index(ws) is None
 
 
-def draft_key(ws: Path, indexer) -> dict:
+def draft_key(ws: Path, indexer=None) -> dict:
+    """`indexer` is ignored (kept for older callers): functions come from rmeval's own inventory."""
     case = load_case(ws)
-    if not gitops.is_committed_and_clean(ws, "results/run.json"):
-        raise RuntimeError("no saved RepoMedic results yet; the answer key (and its draft) must come AFTER the run")
+    if not all_runs_saved(ws):
+        raise RuntimeError("not all RepoMedic runs are saved yet; the answer key (and its draft) must come AFTER the run")
     hist = ws / "history"
-    before = read_json(ws / "inventory.json")
-    before_by_name = units_by_name(before)
+    before_by_name = {(u["source_path"], u["qualified_name"]): u for u in own_units(ws)["units"]}
 
     commits_out = []
     for c in gitops.commits_between(hist, case.before_sha, case.until_sha):
         hunks = gitops.diff_hunks(hist, c.sha)
         old_paths = sorted({h.old_path for h in hunks if h.old_path})
         parent_units: list[dict] = []
-        if old_paths:
-            with tempfile.TemporaryDirectory(prefix="rmeval-parent-") as d:
-                for p in old_paths:
-                    text = gitops.show_file(hist, f"{c.sha}^", p)
-                    if text is not None:
-                        dest = Path(d) / p
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_text(text, encoding="utf-8")
-                parent_units = indexer(Path(d)).get("units", [])
+        for p in old_paths:
+            text = gitops.show_file(hist, f"{c.sha}^", p)
+            if text is not None:
+                parent_units += file_units(p, text)
 
         touched: dict[str, dict] = {}
         unmapped = []
@@ -66,7 +56,7 @@ def draft_key(ws: Path, indexer) -> dict:
             lo, hi = h.old_range
             hit = None
             for line in range(lo, hi + 1):
-                hit = _innermost(parent_units, h.old_path, line)
+                hit = innermost(parent_units, h.old_path, line)
                 if hit:
                     break
             if not hit:

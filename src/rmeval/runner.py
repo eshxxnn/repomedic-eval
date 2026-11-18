@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import gitops
 from .blackbox import RepoMedic
-from .workspace import load_case, read_json, utcnow, write_json
+from .workspace import load_case, read_json, results_dir, utcnow, write_json
 
 
 class RunRefused(RuntimeError):
@@ -26,11 +26,25 @@ def _run_dirs(runs: Path) -> set[str]:
     return {d.name for d in runs.iterdir() if d.is_dir() and (d / "run.json").exists()}
 
 
-def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None = None,
-             verify: bool = True, fake: bool = False) -> dict:
+def next_run_index(ws: Path) -> int | None:
+    """The first of the case's pre-declared runs that has no saved results yet (None = all done)."""
     case = load_case(ws)
-    if (ws / "results" / "run.json").exists():
-        raise RunRefused("this case already has saved results; one run per case (start a new case to run again)")
+    for i in range(1, case.runs + 1):
+        if not (results_dir(ws, i) / "run.json").exists():
+            return i
+    return None
+
+
+def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None = None,
+             verify: bool = True, fake: bool = False, run_index: int | None = None) -> dict:
+    case = load_case(ws)
+    nxt = next_run_index(ws)
+    if nxt is None:
+        raise RunRefused(f"this case already has all {case.runs} declared run(s) saved; one set of runs per case "
+                         "(start a new case to run again)")
+    i = run_index or nxt
+    if i != nxt:
+        raise RunRefused(f"runs are done in order; the next one is run {nxt}")
     if (ws / "key.json").exists():
         raise RunRefused("key.json already exists; the run must happen BEFORE the answer key is written")
     target, runs = ws / "target", ws / "runs"
@@ -40,7 +54,8 @@ def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None 
     log_path = ws / "run_log.json"
     log = read_json(log_path) if log_path.exists() else {"case": case.name, "attempts": []}
     if not resume:
-        unfinished = [a for a in log["attempts"] if a.get("status") not in ("completed", None)]
+        done_ids = {a["run_id"] for a in log["attempts"] if a.get("status") == "completed"}
+        unfinished = [a for a in log["attempts"] if a.get("status") not in ("completed", None) and a["run_id"] not in done_ids]
         if unfinished and not fake:
             last = unfinished[-1]["run_id"]
             raise RunRefused(f"run {last} did not finish ({unfinished[-1]['status']}); resume it with --resume {last}")
@@ -65,7 +80,7 @@ def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None 
     status = manifest.get("status")
 
     log["attempts"].append({
-        "run_id": run_id, "resumed": bool(resume), "started_at": started, "finished_at": utcnow(),
+        "run_index": i, "run_id": run_id, "resumed": bool(resume), "started_at": started, "finished_at": utcnow(),
         "exit_code": rc, "status": status, "status_detail": manifest.get("status_detail"),
         "model": manifest.get("model", model), "verify": verify and not fake, "fake": fake,
         "repomedic": rm.version(),
@@ -74,11 +89,16 @@ def run_case(ws: Path, rm: RepoMedic, model: str = "sonnet", resume: str | None 
 
     if status != "completed":
         gitops.ws_commit(ws, f"[rmeval] run {run_id} paused ({status})", ["run_log.json"])
-        return {"run_id": run_id, "status": status, "detail": manifest.get("status_detail"), "saved": False}
+        return {"run_id": run_id, "status": status, "detail": manifest.get("status_detail"), "saved": False, "run_index": i}
 
-    shutil.copytree(runs / run_id, ws / "results", dirs_exist_ok=False)
-    log["final_run_id"] = run_id
+    dest = results_dir(ws, i)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(runs / run_id, dest, dirs_exist_ok=False)
+    if i == 1:
+        log["final_run_id"] = run_id
+    log.setdefault("final_run_ids", {})[str(i)] = run_id
     write_json(log_path, log)
-    gitops.ws_commit(ws, f"[rmeval] results of {run_id} saved (before any answer key exists)", ["run_log.json", "results"])
-    return {"run_id": run_id, "status": status, "saved": True, "counts": {
+    rel = dest.relative_to(ws).as_posix()
+    gitops.ws_commit(ws, f"[rmeval] results of run {i} ({run_id}) saved (before any answer key exists)", ["run_log.json", rel])
+    return {"run_id": run_id, "status": status, "saved": True, "run_index": i, "counts": {
         k: manifest.get(k) for k in ("completed_units", "failed_units", "findings_total", "findings_by_status")}}

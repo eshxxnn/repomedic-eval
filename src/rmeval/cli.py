@@ -1,19 +1,21 @@
-"""rmeval: replay real bug-fix history against RepoMedic.
+"""rmeval: an adversarial, independent evaluation of RepoMedic (eval v2).
 
-  rmeval init <ws> --repo URL --before TAG --until TAG   clone, export old release, write rules
-  rmeval auto <ws>                                        everything below, unattended
+  rmeval init <ws> --repo URL --before TAG --until TAG [--runs N --split dev|holdout]
+  rmeval init-synthetic <ws> --repo URL --ref TAG [--mutants N]   injected bugs, exact key
+  rmeval auto <ws>                     everything below, unattended (stops for the person's key review)
 
-  rmeval run <ws>                                         scan the old release (black box), save results
-  rmeval draft-key <ws>                                   list later commits + touched functions
-  rmeval build-key <ws>                                   key judge writes key.json (history only)
-  rmeval lock-key <ws>                                    validate key.json and commit it
-  rmeval replay <ws>                                      re-run saved experiments on fixes/latest (no AI)
-  rmeval baseline <ws>                                    plain "find the bugs" prompt, for comparison
-  rmeval judge <ws>                                       match + triage judges (two votes) + decoys
-  rmeval rejudge <ws> --reason TEXT                       archive triage so it can be judged again
-  rmeval spot-check <ws>                                  sample judge decisions for a person
-  rmeval score <ws>                                       scoreboard
-  rmeval status <ws>                                      what's done, what's next
+  rmeval run <ws>                      scan the release (black box); every declared run, in order
+  rmeval baseline <ws> --kind K        plain | matched | agent  (strongest cheap alternatives)
+  rmeval draft-key / build-key <ws>    later commits -> key (two blind judges, history only)
+  rmeval review-key <ws>               the person reviews the key BEFORE it is locked
+  rmeval lock-key <ws>                 validate and commit the key
+  rmeval memory-probe <ws>             does the model remember these fixes without code?
+  rmeval replay <ws>                   differential fix replays, proof audit, latest, bisect (Docker, no AI)
+  rmeval judge <ws>                    assess every variant + calibration + review sample
+  rmeval review <ws>                   the person's blind review of sampled judge decisions
+  rmeval score <ws>                    scoreboard (failures first) + ledger line
+  rmeval compare A B                   two RepoMedic commits, bug by bug, from the ledger
+  rmeval status <ws> | rejudge | upgrade | reveal | clean | suite ...
 """
 
 from __future__ import annotations
@@ -26,8 +28,12 @@ from .blackbox import BlackBoxError, RepoMedic
 from .gitops import GitError
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help=__doc__)
+suite_app = typer.Typer(no_args_is_help=True, help="Many cases scored the same way (suite.toml).")
+app.add_typer(suite_app, name="suite")
 
 RM_OPT = typer.Option(None, "--repomedic", help="Path to the RepoMedic checkout (default: sibling ../repomedic).")
+JUDGE_OPT = typer.Option("sonnet", help="First judge model (also writes the key and groups duplicates).")
+SECOND_OPT = typer.Option("opus", help="Second, independent judge ('none' for a single vote; not recommended).")
 
 
 def _rm(path: Path | None) -> RepoMedic:
@@ -38,124 +44,9 @@ def _rm(path: Path | None) -> RepoMedic:
         raise typer.Exit(2)
 
 
-def _fail(e: Exception, code: int = 1):
+def _fail(e, code: int = 1):
     typer.echo(f"error: {e}", err=True)
     raise typer.Exit(code)
-
-
-@app.command()
-def init(
-    ws: Path = typer.Argument(..., help="New, empty workspace folder (keep it OUTSIDE the RepoMedic repo)."),
-    repo: str = typer.Option(..., help="Git URL (or local path) of the repository to test on."),
-    before: str = typer.Option(..., help="The old release to scan (tag, branch or commit)."),
-    until: str = typer.Option(..., help="The last release whose bug fixes form the answer key."),
-    name: str | None = typer.Option(None, help="Case name (default: repo name)."),
-    repomedic: Path | None = RM_OPT,
-) -> None:
-    """Set up a case: clone, export the old release WITHOUT history, inventory it, write rules.md."""
-    rm = _rm(repomedic)
-    try:
-        from .workspace import create
-
-        case, info = create(ws.resolve(), repo, before, until, name, rm.index)
-    except (GitError, BlackBoxError, FileExistsError) as e:
-        _fail(e)
-    typer.echo(f"Case       : {case.name}")
-    typer.echo(f"Release    : {case.before_ref} ({case.before_sha[:12]}) -> fixes until {case.until_ref} ({case.until_sha[:12]})")
-    typer.echo(f"Exported   : {info['files']} files into target/ (no git history)")
-    typer.echo(f"Functions  : {info['functions']} (RepoMedic inventory; this is the scan size)")
-    for n in case.notes:
-        typer.echo(f"Note       : {n}")
-    typer.echo("Rules      : rules.md written and committed. Review it now; it must not change after the run.")
-    typer.echo(f"Next       : rmeval run {ws}")
-
-
-@app.command()
-def run(
-    ws: Path = typer.Argument(...),
-    model: str = typer.Option("sonnet", help="Claude model alias for RepoMedic."),
-    resume: str | None = typer.Option(None, "--resume", help="Resume a paused run by id."),
-    verify: bool = typer.Option(True, help="Prove findings in RepoMedic's Docker sandbox."),
-    fake: bool = typer.Option(False, hidden=True, help="Plumbing test with RepoMedic's fake provider."),
-    repomedic: Path | None = RM_OPT,
-) -> None:
-    """Run RepoMedic on target/ (black box). One run per case; paused runs are resumed, never restarted."""
-    from .runner import RunRefused, run_case
-
-    rm = _rm(repomedic)
-    try:
-        out = run_case(ws.resolve(), rm, model=model, resume=resume, verify=verify, fake=fake)
-    except (RunRefused, FileNotFoundError) as e:
-        _fail(e)
-    if out["saved"]:
-        typer.echo(f"Saved      : results of {out['run_id']} -> results/ (committed). Counts: {out['counts']}")
-        typer.echo(f"Next       : rmeval draft-key {ws}  (then the answer-key builder writes key.json WITHOUT opening results/)")
-    else:
-        typer.echo(f"Paused     : {out['run_id']} is {out['status']}: {out.get('detail') or ''}")
-        typer.echo(f"Resume     : rmeval run {ws} --resume {out['run_id']}")
-
-
-@app.command("draft-key")
-def draft_key_cmd(ws: Path = typer.Argument(...), repomedic: Path | None = RM_OPT) -> None:
-    """For the answer-key builder: every commit after the release, flagged if it looks like a fix,
-    with the functions it touched. Doesn't decide anything, and doesn't read results/."""
-    from .draft import draft_key
-
-    rm = _rm(repomedic)
-    try:
-        d = draft_key(ws.resolve(), rm.index)
-    except (RuntimeError, GitError, BlackBoxError, FileNotFoundError) as e:
-        _fail(e)
-    fixes = sum(1 for c in d["commits"] if c["message_looks_like_fix"])
-    typer.echo(f"Commits    : {len(d['commits'])} in {d['range']} ({fixes} with fix-like messages)")
-    typer.echo("Wrote      : key.draft.json and key.template.json")
-    typer.echo("Next       : write key.json using rules.md (don't open results/), then: rmeval lock-key " + str(ws))
-
-
-@app.command("lock-key")
-def lock_key_cmd(ws: Path = typer.Argument(...)) -> None:
-    """Validate key.json and commit it. After this, the key can't change and scoring may begin."""
-    from .key import lock_key
-
-    try:
-        sha = lock_key(ws.resolve())
-    except (ValueError, RuntimeError, FileNotFoundError) as e:
-        _fail(e)
-    typer.echo(f"Locked     : key.json at workspace commit {sha[:12]}")
-    typer.echo(f"Next       : rmeval score {ws}")
-
-
-def _summary(s: dict) -> None:
-    k, pa = s["known_bugs"], s["precision_all_findings"]
-    pct = lambda x: "n/a" if x is None else f"{x * 100:.0f}%"  # noqa: E731
-    typer.echo(f"Known bugs : {k['found']} of {k['total']} found ({k['found_proven']} Proven, "
-               f"{k['confirmed_by_replay']} confirmed by replay)")
-    typer.echo(f"Precision  : any defect {pct(pa['precision_any_defect'])}, worth fixing {pct(pa['precision_worth_fixing'])} "
-               f"({pa['false_alarms']} false alarms, {pa['unsure']} unsure)")
-    cal = s.get("judge_calibration") or {}
-    if cal.get("status") == "done":
-        typer.echo(f"Judges     : accepted {cal['accepted_as_real']} of {cal['decoys']} planted false claims")
-    b = s.get("baseline")
-    if b and b.get("status") == "scored":
-        bk, bp = b["known_bugs"], b["precision_all_findings"]
-        typer.echo(f"Baseline   : {bk['found']} of {bk['total']} known bugs, {bp['findings']} findings, any defect "
-                   f"{pct(bp['precision_any_defect'])}, worth fixing {pct(bp['precision_worth_fixing'])}")
-
-
-@app.command()
-def score(ws: Path = typer.Argument(...)) -> None:
-    """Compare results with the locked key. Stops to ask for judgments (matches.json, triage.json)."""
-    from .score import NeedsInput, score as do_score
-
-    try:
-        s = do_score(ws.resolve())
-    except NeedsInput as e:
-        typer.echo(f"Needs input: {e}. Run `rmeval judge {ws}` or fill it in, then `rmeval score {ws}` again.")
-        raise typer.Exit(3)
-    except (RuntimeError, FileNotFoundError) as e:
-        _fail(e)
-    _summary(s)
-    typer.echo("Wrote      : score.md, score.json (committed)")
 
 
 def _judge(model: str):
@@ -176,141 +67,391 @@ def _judges(primary: str, second: str) -> list:
     return js
 
 
-JUDGE_OPT = typer.Option("sonnet", help="Primary judge model (also writes the key and decoys).")
-SECOND_OPT = typer.Option("opus", help="Second, independent triage judge ('none' for a single vote).")
+def _limit(fn):
+    from .llm import LimitReached
+
+    try:
+        return fn()
+    except LimitReached as e:
+        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
+
+
+def _pct(x) -> str:
+    return "n/a" if x is None else f"{x * 100:.0f}%"
+
+
+def _summary(s: dict) -> None:
+    for r in s["runs"]:
+        k, p = r["known_bugs"], r["precision"]
+        typer.echo(f"{r['variant']:<17}: known bugs {k['found']} of {k['total']} ({k['found_by_replay']} by differential replay); "
+                   f"precision {_pct(p['headline'])} [{p['headline_basis']}]; false Proven {p['false_proven']}; "
+                   f"false alarms {len(r['failures']['false_alarms'])}")
+    for name, b in s["baselines"].items():
+        typer.echo(f"{name:<17}: known bugs {b['known_bugs']['found']} of {b['known_bugs']['total']}; "
+                   f"precision {_pct(b['precision']['headline'])}")
+    vs = s.get("versus_best_baseline")
+    if vs:
+        typer.echo(f"Versus best : RepoMedic wins {vs['repomedic_wins']} of {vs['of']} measures against {vs['best_baseline']}")
+    cal = s["calibration"]
+    if cal.get("status") == "done":
+        fa = cal["false_accept"]
+        typer.echo(f"Calibration: judges credited {fa['credited']} of {fa['n']} planted non-defects")
+    typer.echo(f"Review     : {s['review']['status']}; key reviewed by a person: {s['provenance']['key_reviewed_by_person']}")
+
+
+# ------------------------------------------------------------------ setup
+
+@app.command()
+def init(ws: Path = typer.Argument(..., help="New, empty workspace folder (OUTSIDE the RepoMedic repo)."),
+         repo: str = typer.Option(..., help="Git URL (or local path) of the repository to test on."),
+         before: str = typer.Option(..., help="The old release to scan (tag, branch or commit)."),
+         until: str = typer.Option(..., help="The last release whose bug fixes form the answer key."),
+         name: str | None = typer.Option(None, help="Case name (default: repo name)."),
+         runs: int = typer.Option(1, help="RepoMedic runs for this case, declared now; every run counts."),
+         split: str = typer.Option("dev", help="dev (misses may be inspected) or holdout (summary only)."),
+         repomedic: Path | None = RM_OPT) -> None:
+    """Set up a case: clone, export the release WITHOUT history, inventory it (rmeval's own), write rules.md."""
+    from .workspace import create
+
+    rm = _rm(repomedic)
+    try:
+        case, info = create(ws.resolve(), repo, before, until, name, rm.index, runs=runs, split=split)
+    except (GitError, BlackBoxError, FileExistsError, ValueError) as e:
+        _fail(e)
+    typer.echo(f"Case       : {case.name} (eval {case.eval_version}, {case.split}, {case.runs} run(s))")
+    typer.echo(f"Release    : {case.before_ref} ({case.before_sha[:12]}) -> fixes until {case.until_ref} ({case.until_sha[:12]})")
+    typer.echo(f"Functions  : {info['functions']} by rmeval's inventory (RepoMedic lists {info['repomedic_units']} units)")
+    for n in case.notes:
+        typer.echo(f"Note       : {n}")
+    typer.echo("Rules      : rules.md written and committed before the run.")
+    typer.echo(f"Next       : rmeval auto {ws}")
+
+
+@app.command("init-synthetic")
+def init_synthetic(ws: Path = typer.Argument(...), repo: str = typer.Option(...),
+                   ref: str = typer.Option(..., help="A clean release to inject bugs into."),
+                   mutants: int = typer.Option(15), seed: int | None = typer.Option(None),
+                   name: str | None = typer.Option(None), runs: int = typer.Option(1), split: str = typer.Option("dev"),
+                   repomedic: Path | None = RM_OPT) -> None:
+    """A case whose known bugs are mutations injected by rmeval (exact key, can't be memorized)."""
+    from .synthetic import create_synthetic
+
+    rm = _rm(repomedic)
+    try:
+        case, info = create_synthetic(ws.resolve(), repo, ref, mutants, seed, name, rm.index, runs=runs, split=split)
+    except (GitError, BlackBoxError, FileExistsError, RuntimeError, ValueError) as e:
+        _fail(e)
+    typer.echo(f"Case       : {case.name}: {info['mutants']} mutants in {info['functions']} functions (seed {info['seed']})")
+    typer.echo(f"Next       : rmeval auto {ws}")
+
+
+@app.command()
+def run(ws: Path = typer.Argument(...), model: str = typer.Option("sonnet"),
+        resume: str | None = typer.Option(None, "--resume"), verify: bool = typer.Option(True),
+        fake: bool = typer.Option(False, hidden=True), repomedic: Path | None = RM_OPT) -> None:
+    """Run RepoMedic on target/ (black box): the next of the case's declared runs."""
+    from .runner import RunRefused, run_case
+
+    try:
+        out = run_case(ws.resolve(), _rm(repomedic), model=model, resume=resume, verify=verify, fake=fake)
+    except (RunRefused, FileNotFoundError) as e:
+        _fail(e)
+    if out["saved"]:
+        typer.echo(f"Saved      : run {out['run_index']} ({out['run_id']}). Counts: {out['counts']}")
+    else:
+        typer.echo(f"Paused     : {out['run_id']} is {out['status']}. Resume: rmeval run {ws} --resume {out['run_id']}")
+
+
+@app.command()
+def baseline(ws: Path = typer.Argument(...), kind: str = typer.Option("plain", help="plain | matched | agent"),
+             model: str = typer.Option("sonnet", help="Same model RepoMedic used.")) -> None:
+    """A baseline RepoMedic must beat. It sees only the scanned release's files."""
+    from .baseline import run_agent_baseline, run_baseline, run_matched_baseline
+
+    w = ws.resolve()
+    if kind == "agent":
+        meta = _limit(lambda: run_agent_baseline(w, model, log=typer.echo))
+    elif kind == "matched":
+        meta = _limit(lambda: run_matched_baseline(w, _judge(model), model, log=typer.echo))
+    elif kind == "plain":
+        meta = _limit(lambda: run_baseline(w, _judge(model), model, log=typer.echo))
+    else:
+        _fail("kind must be plain, matched or agent")
+    typer.echo(f"Baseline   : {meta['findings']} findings (notional cost {meta.get('cost_usd')} USD)")
+
+
+# ------------------------------------------------------------------ key
+
+@app.command("draft-key")
+def draft_key_cmd(ws: Path = typer.Argument(...)) -> None:
+    """Every commit after the release with the functions it touched (rmeval's inventory). Decides nothing."""
+    from .draft import draft_key
+
+    try:
+        d = draft_key(ws.resolve())
+    except (RuntimeError, GitError, FileNotFoundError) as e:
+        _fail(e)
+    typer.echo(f"Commits    : {len(d['commits'])} in {d['range']} -> key.draft.json")
 
 
 @app.command("build-key")
-def build_key_cmd(ws: Path = typer.Argument(...), judge_model: str = JUDGE_OPT,
-                  issues: bool = typer.Option(True, help="Fetch linked GitHub issues/PRs with the gh CLI (public data).")) -> None:
-    """Write key.json with the key judge. It sees rules.md and the commit history only, never results/."""
+def build_key_cmd(ws: Path = typer.Argument(...), judge_model: str = JUDGE_OPT, second_judge_model: str = SECOND_OPT,
+                  issues: bool = typer.Option(True, help="Fetch linked GitHub issues/PRs with gh (public data).")) -> None:
+    """Two blind key judges decide each commit from history only. Disagreements become DISPUTED known bugs."""
     from .judges import build_key
-    from .llm import LimitReached
 
     try:
-        key = build_key(ws.resolve(), _judge(judge_model), fetch_issues=issues)
-    except LimitReached as e:
-        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
+        key = _limit(lambda: build_key(ws.resolve(), _judges(judge_model, second_judge_model), fetch_issues=issues))
     except (FileExistsError, FileNotFoundError, GitError) as e:
         _fail(e)
-    typer.echo(f"Key        : {len(key['bugs'])} known bug(s), {len(key['excluded'])} excluded commit(s) -> key.json")
-    typer.echo(f"Next       : review key.json if you like, then rmeval lock-key {ws}")
+    typer.echo(f"Key        : {len(key['bugs'])} known bug(s) ({sum(b['disputed'] for b in key['bugs'])} disputed), "
+               f"{len(key['excluded'])} excluded")
+    typer.echo(f"Next       : rmeval review-key {ws}   (a person, without looking at results)")
 
+
+@app.command("review-key")
+def review_key_cmd(ws: Path = typer.Argument(...)) -> None:
+    """The person reviews the key, blind first, before it's locked. Results are never shown."""
+    from .review import review_key
+
+    try:
+        review_key(ws.resolve(), ask=input, say=typer.echo)
+    except (RuntimeError, FileNotFoundError) as e:
+        _fail(e)
+    typer.echo(f"Next       : rmeval lock-key {ws}  (or rmeval auto {ws})")
+
+
+@app.command("lock-key")
+def lock_key_cmd(ws: Path = typer.Argument(...),
+                 allow_unreviewed: bool = typer.Option(False, help="Lock without a person's review (the scoreboard says so).")) -> None:
+    """Validate key.json and commit it. After this the key can't change."""
+    from .key import NeedsKeyReview, lock_key
+
+    try:
+        sha = lock_key(ws.resolve(), allow_unreviewed=allow_unreviewed)
+    except (ValueError, RuntimeError, FileNotFoundError, NeedsKeyReview) as e:
+        _fail(e)
+    typer.echo(f"Locked     : key.json at workspace commit {sha[:12]}")
+
+
+@app.command("memory-probe")
+def memory_probe_cmd(ws: Path = typer.Argument(...), model: str = typer.Option("sonnet", help="RepoMedic's model."),
+                     judge_model: str = JUDGE_OPT, second_judge_model: str = SECOND_OPT) -> None:
+    """Ask the scanning model what it remembers about these fixes, with no code. Recalled bugs are flagged."""
+    from . import gitops
+    from .judges import memory_probe
+
+    w = ws.resolve()
+    d = _limit(lambda: memory_probe(w, _judge(model), _judges(judge_model, second_judge_model), log=typer.echo))
+    gitops.ws_commit(w, "[rmeval] memory probe", ["memory_probe.json", "judgments"])
+    typer.echo(f"Recalled   : {', '.join(d['memorized_bugs']) or 'nothing specific'}")
+
+
+# ------------------------------------------------------------------ evidence and judging
 
 @app.command()
 def replay(ws: Path = typer.Argument(...), repomedic: Path | None = RM_OPT) -> None:
-    """Re-run RepoMedic's saved experiments against each fix commit and the latest code (Docker; no AI)."""
-    from .replay import replay_all
+    """Differential fix replays, proof audit, latest and bisect for every run (Docker; no AI)."""
+    from .replay import SandboxDown, replay_all
+    from .workspace import load_case
 
+    w = ws.resolve()
+    rm = _rm(repomedic)
     try:
-        data = replay_all(ws.resolve(), _rm(repomedic), log=typer.echo)
-    except (RuntimeError, GitError) as e:
+        for i in range(1, load_case(w).runs + 1):
+            d = replay_all(w, rm, run=i, log=typer.echo)
+            typer.echo(f"Run {i}      : {sum(x['differential'] for x in d['fix'].values())} differential matches, "
+                       f"{sum(a['result'] == 'failed' for a in d['audit'].values())} failed audits, "
+                       f"{sum(b.get('status') == 'found' for b in d['bisect'].values())} bisected later changes")
+    except (RuntimeError, GitError, SandboxDown) as e:
         _fail(e)
-    typer.echo(f"Replays    : {len(data['fix'])} against fix commits, {len(data['latest'])} against latest -> replays.json")
-
-
-@app.command()
-def baseline(ws: Path = typer.Argument(...), model: str = typer.Option("sonnet", help="Same model RepoMedic used.")) -> None:
-    """Plain-prompt comparison: ask the model to 'find the bugs' in each scanned file, with no RepoMedic method."""
-    from .baseline import run_baseline
-    from .llm import LimitReached
-
-    try:
-        meta = run_baseline(ws.resolve(), _judge(model), model, log=typer.echo)
-    except LimitReached as e:
-        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
-    typer.echo(f"Baseline   : {meta['findings']} findings from {meta['files']} files -> baseline/findings.json")
-    typer.echo(f"Next       : rmeval judge {ws}")
 
 
 @app.command()
 def judge(ws: Path = typer.Argument(...), judge_model: str = JUDGE_OPT, second_judge_model: str = SECOND_OPT,
-          decoys: int = typer.Option(8, help="Planted false claims to measure judge leniency (0 = skip)."),
-          repomedic: Path | None = RM_OPT) -> None:
-    """Fill undecided matches and triage (RepoMedic and baseline) with independent judges; decisions already made are kept."""
-    from .judges import judge_decoys, judge_matches, judge_triage, make_decoys
-    from .llm import LimitReached
+          calibration: bool = typer.Option(True)) -> None:
+    """Assess every variant (gate, match, fixed-later, claim, defect, duplicates), calibrate, sample for review."""
+    from .assess import assess_variant, calibrate
+    from .review import make_sample
+    from .workspace import variant_names
 
     w = ws.resolve()
     js = _judges(judge_model, second_judge_model)
-    idx = _rm(repomedic).index
-    variants = ["repomedic"] + (["baseline"] if (w / "baseline" / "findings.json").exists() else [])
     try:
-        n = sum(judge_matches(w, js[0], variant=v, log=typer.echo) for v in variants)
-        if decoys:
-            make_decoys(w, js[0], count=decoys, log=typer.echo)
-            judge_decoys(w, js, idx, log=typer.echo)
-        n += sum(judge_triage(w, js, idx, variant=v, log=typer.echo) for v in variants)
-    except LimitReached as e:
-        _fail(f"usage limit: {e}. Progress is saved; run the same command again later.", 4)
+        for name in variant_names(w):
+            _limit(lambda name=name: assess_variant(w, name, js, log=typer.echo))
+        if calibration:
+            _limit(lambda: calibrate(w, js, log=typer.echo))
+        d = make_sample(w)
     except RuntimeError as e:
         _fail(e)
-    typer.echo(f"Judged     : {n} decision(s). Next: rmeval spot-check {ws}, then rmeval score {ws}")
+    typer.echo(f"Sampled    : {len(d['items'])} judge decisions for your blind review (rmeval review {ws})")
 
 
 @app.command()
-def rejudge(ws: Path = typer.Argument(...), reason: str = typer.Option(..., help="Why (recorded in the archive).")) -> None:
-    """Archive the current triage/decoys/spot-check/score (committed) so the triage can be judged again."""
-    from .rejudge import archive_triage
+def review(ws: Path = typer.Argument(...)) -> None:
+    """Blind review of sampled judge decisions: your verdict first, then the pipeline's. Overrides the judges."""
+    from .review import review as do_review
 
-    dest = archive_triage(ws.resolve(), reason)
-    typer.echo(f"Archived   : previous triage -> {dest} (committed). Next: rmeval judge {ws}")
-
-
-@app.command("spot-check")
-def spot_check_cmd(ws: Path = typer.Argument(...), rate: float = typer.Option(0.2, help="Share of judge decisions to sample."),
-                   seed: int | None = typer.Option(None, help="Random seed (recorded either way).")) -> None:
-    """Sample judge decisions for a person to confirm; the scoreboard reports the agreement rate."""
-    from .spotcheck import make_spotcheck
-
-    d = make_spotcheck(ws.resolve(), rate=rate, seed=seed)
-    typer.echo(f"Sampled    : {len(d['items'])} of {d['pool_size']} judge decisions -> spotcheck.json (seed {d['seed']})")
-    typer.echo(f"Next       : set person_agrees for each, then rmeval score {ws}")
+    do_review(ws.resolve(), ask=input, say=typer.echo)
+    typer.echo(f"Next       : rmeval score {ws}")
 
 
 @app.command()
-def auto(
-    ws: Path = typer.Argument(..., help="A workspace made by `rmeval init`."),
-    model: str = typer.Option("sonnet", help="RepoMedic's model (and the baseline's)."),
-    judge_model: str = JUDGE_OPT,
-    second_judge_model: str = SECOND_OPT,
-    use_baseline: bool = typer.Option(True, "--baseline/--no-baseline", help="Also score a plain 'find the bugs' prompt."),
-    use_replay: bool = typer.Option(True, "--replay/--no-replay", help="Re-run saved experiments on fixes/latest (Docker)."),
-    decoys: int = typer.Option(8, help="Planted false claims to measure judge leniency (0 = skip)."),
-    spot_rate: float = typer.Option(0.2, help="Share of judge decisions sampled for a human spot-check."),
-    poll_minutes: float = typer.Option(20, help="On a usage limit, retry every N minutes."),
-    max_wait_hours: float = typer.Option(8, help="Give up after waiting this long in total."),
-    fake: bool = typer.Option(False, hidden=True),
-    repomedic: Path | None = RM_OPT,
-) -> None:
-    """Everything after init, unattended: run -> baseline -> key -> lock -> replay -> judges -> spot-check sample -> score."""
-    from .auto import auto as run_auto
+def score(ws: Path = typer.Argument(...), ledger: bool = typer.Option(True, help="Append to the results ledger.")) -> None:
+    """The scoreboard (failures first). Appends a line per run to the ledger."""
+    from .score import NeedsInput, score as do_score
 
-    js = _judges(judge_model, second_judge_model)
-    base = _judge(model) if use_baseline else None
     try:
-        s = run_auto(ws.resolve(), _rm(repomedic), js, model=model, fake_run=fake, use_replay=use_replay, baseline_call=base,
-                     decoys=decoys, spot_rate=spot_rate, poll_minutes=poll_minutes, max_wait_hours=max_wait_hours,
-                     log=typer.echo)
-    except (RuntimeError, TimeoutError, GitError, FileExistsError) as e:
+        s = do_score(ws.resolve(), append_ledger=ledger)
+    except NeedsInput as e:
+        _fail(f"needs input: {e}", 3)
+    except (RuntimeError, FileNotFoundError) as e:
         _fail(e)
     _summary(s)
     typer.echo(f"Scoreboard : {ws / 'score.md'}")
-    typer.echo(f"Then       : check spotcheck.json (person_agrees) and re-run rmeval score {ws}")
+
+
+@app.command()
+def compare(a: str = typer.Argument(..., help="RepoMedic commit (prefix)"), b: str = typer.Argument(...),
+            ledger: Path | None = typer.Option(None, help="Ledger file (default: $RMEVAL_LEDGER or ./ledger.jsonl)")) -> None:
+    """Two RepoMedic versions, bug by bug, on the cases both were scored on (same eval version)."""
+    from .ledger import compare as do_compare, ledger_path, render_compare
+
+    try:
+        typer.echo(render_compare(do_compare(ledger or ledger_path(), a, b)))
+    except ValueError as e:
+        _fail(e)
 
 
 @app.command()
 def status(ws: Path = typer.Argument(...)) -> None:
-    """Show which steps are done and what to do next."""
+    """What's done and what's next."""
     from .workspace import step_status
 
-    nxt = None
-    for name, done, how in step_status(ws.resolve()):
-        typer.echo(f"  [{'x' if done else ' '}] {name}")
-        if not done and nxt is None:
-            nxt = how
-    typer.echo(f"Next: {nxt}" if nxt else "All steps done.")
+    for name, ok, how in step_status(ws.resolve()):
+        typer.echo(f"  [{'x' if ok else ' '}] {name}" + ("" if ok else f"   -> {how}"))
 
 
-if __name__ == "__main__":
-    app()
+@app.command()
+def rejudge(ws: Path = typer.Argument(...), reason: str = typer.Option(...)) -> None:
+    """Archive the current decisions (committed) so they can be judged again with the same key."""
+    from .rejudge import archive_triage
+
+    typer.echo(f"Archived   : {archive_triage(ws.resolve(), reason)}. Next: rmeval judge {ws}")
+
+
+@app.command()
+def upgrade(ws: Path = typer.Argument(...), reason: str = typer.Option("upgrade to eval v2")) -> None:
+    """Re-score an older case under eval v2: archive v1 key/decisions, rebuild the key blind, keep RepoMedic's run."""
+    from .rejudge import upgrade_to_v2
+
+    try:
+        dest = upgrade_to_v2(ws.resolve(), reason)
+    except RuntimeError as e:
+        _fail(e)
+    typer.echo(f"Upgraded   : v1 material archived in {dest}. Next: rmeval auto {ws}")
+
+
+@app.command()
+def reveal(ws: Path = typer.Argument(...), reason: str = typer.Option(...)) -> None:
+    """Turn a holdout case into a dev case, permanently (before looking at its misses)."""
+    from .suite import reveal as do_reveal
+
+    try:
+        do_reveal(ws.resolve(), reason)
+    except ValueError as e:
+        _fail(e)
+    typer.echo("Revealed   : this case is a dev case from now on.")
+
+
+@app.command()
+def clean(ws: Path = typer.Argument(...)) -> None:
+    """Delete re-creatable folders (history/, trees/, runs/)."""
+    from .rejudge import clean as do_clean
+
+    typer.echo(f"Removed    : {', '.join(do_clean(ws.resolve())) or 'nothing'}")
+
+
+# ------------------------------------------------------------------ unattended
+
+def _auto(ws: Path, rm, js, model, baselines, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours, fake=False):
+    from .auto import auto as run_auto
+
+    base = _judge(model) if ({"baseline", "baseline-matched"} & set(baselines)) else None
+    probe = _judge(model)
+    return run_auto(ws, rm, js, model=model, fake_run=fake, use_replay=use_replay, baseline_call=base,
+                    baselines=tuple(baselines), probe_call=probe, allow_unreviewed_key=allow_unreviewed_key,
+                    poll_minutes=poll_minutes, max_wait_hours=max_wait_hours, log=typer.echo)
+
+
+BASELINES_OPT = typer.Option("baseline,baseline-matched,baseline-agent",
+                             help="Comma list of baselines: baseline, baseline-matched, baseline-agent ('' for none).")
+
+
+@app.command()
+def auto(ws: Path = typer.Argument(..., help="A workspace made by `rmeval init`."),
+         model: str = typer.Option("sonnet", help="RepoMedic's model (and the baselines')."),
+         judge_model: str = JUDGE_OPT, second_judge_model: str = SECOND_OPT,
+         baselines: str = BASELINES_OPT,
+         use_replay: bool = typer.Option(True, "--replay/--no-replay", help="Mechanical evidence (needs Docker)."),
+         allow_unreviewed_key: bool = typer.Option(False, help="Don't stop for the person's key review."),
+         poll_minutes: float = typer.Option(20), max_wait_hours: float = typer.Option(8),
+         fake: bool = typer.Option(False, hidden=True), repomedic: Path | None = RM_OPT) -> None:
+    """Everything after init, unattended. Stops once for the person's key review unless told not to."""
+    from .replay import SandboxDown
+
+    bl = [b.strip() for b in baselines.split(",") if b.strip()]
+    try:
+        s = _auto(ws.resolve(), _rm(repomedic), _judges(judge_model, second_judge_model), model, bl, use_replay,
+                  allow_unreviewed_key, poll_minutes, max_wait_hours, fake)
+    except (RuntimeError, TimeoutError, GitError, FileExistsError, SandboxDown) as e:
+        _fail(e)
+    if s["status"] == "needs_key_review":
+        typer.echo(f"Stopped    : review the key: rmeval review-key {ws}, then rmeval auto {ws} again")
+        raise typer.Exit(5)
+    _summary(s)
+    typer.echo(f"Scoreboard : {ws / 'score.md'}")
+    typer.echo(f"Then       : rmeval review {ws} (blind), then rmeval score {ws}")
+
+
+# ------------------------------------------------------------------ suite
+
+@suite_app.command("init")
+def suite_init(manifest: Path = typer.Argument(...), repomedic: Path | None = RM_OPT) -> None:
+    """Create every case workspace listed in suite.toml that doesn't exist yet."""
+    from .suite import init_all, load
+
+    made = init_all(load(manifest), _rm(repomedic).index, log=typer.echo)
+    typer.echo(f"Created    : {', '.join(made) or 'nothing new'}")
+
+
+@suite_app.command("status")
+def suite_status(manifest: Path = typer.Argument(...)) -> None:
+    from .suite import load, status as st
+
+    for row in st(load(manifest)):
+        typer.echo(f"  {row['case']:<30} [{row['split']}] next: {row['next']}")
+
+
+@suite_app.command("auto")
+def suite_auto(manifest: Path = typer.Argument(...), model: str = typer.Option("sonnet"), judge_model: str = JUDGE_OPT,
+               second_judge_model: str = SECOND_OPT, baselines: str = BASELINES_OPT,
+               use_replay: bool = typer.Option(True, "--replay/--no-replay"),
+               allow_unreviewed_key: bool = typer.Option(False), poll_minutes: float = typer.Option(20),
+               max_wait_hours: float = typer.Option(24), repomedic: Path | None = RM_OPT) -> None:
+    """Run `auto` on every case in turn. Cases waiting for a key review are skipped and listed."""
+    from .suite import load, workspace
+
+    s = load(manifest)
+    rm, js = _rm(repomedic), _judges(judge_model, second_judge_model)
+    bl = [b.strip() for b in baselines.split(",") if b.strip()]
+    waiting = []
+    for c in s["cases"]:
+        ws = workspace(s, c)
+        typer.echo(f"=== {c['name']} ===")
+        out = _auto(ws, rm, js, model, bl, use_replay, allow_unreviewed_key, poll_minutes, max_wait_hours)
+        if out["status"] == "needs_key_review":
+            waiting.append(c["name"])
+    if waiting:
+        typer.echo(f"Waiting for key review: {', '.join(waiting)}")

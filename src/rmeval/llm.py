@@ -58,6 +58,10 @@ class ClaudeJudge:
     def __init__(self, model: str = "sonnet", timeout_s: int = 600):
         self.model = model
         self.timeout_s = timeout_s
+        self.resolved: set[str] = set()  # exact model ids actually used (aliases like "sonnet" drift)
+        self.calls = 0
+        self.cost_usd = 0.0
+        self.last_meta: dict | None = None
         self.binary = find_claude()
         if self.binary is None:
             raise LLMError("Claude Code CLI not found (install it or set RMEVAL_CLAUDE_BIN)")
@@ -93,7 +97,15 @@ class ClaudeJudge:
             raise LimitReached(text[:200] or "usage limit reached")
         if env.get("is_error") or env.get("subtype") != "success" or not isinstance(env.get("structured_output"), dict):
             raise LLMError(f"judge call failed: {env.get('subtype')} {text[:200]}")
+        self._account(env)
         return env["structured_output"]
 
+    def _account(self, env: dict) -> None:
+        models = sorted((env.get("modelUsage") or {}).keys())
+        self.resolved.update(models)
+        self.calls += 1
+        self.cost_usd += float(env.get("total_cost_usd") or 0)
+        self.last_meta = {"models": models, "notional_cost_usd": env.get("total_cost_usd"), "duration_ms": env.get("duration_ms")}
+
     def describe(self) -> dict[str, Any]:
-        return {"kind": "claude-code", "model": self.model}
+        return {"kind": "claude-code", "model": self.model, "resolved": sorted(self.resolved)}

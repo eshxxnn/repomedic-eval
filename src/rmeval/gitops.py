@@ -146,3 +146,15 @@ def is_committed_and_clean(ws: Path, path: str) -> bool:
 def first_commit_adding(ws: Path, path: str) -> str | None:
     out = git(["log", "--diff-filter=A", "--format=%H", "--reverse", "--", path], cwd=ws).split()
     return out[0] if out else None
+
+
+def first_parent_commits(repo: Path, start: str, end: str) -> list[str]:
+    """Commits on the first-parent line from `start` (exclusive) to `end` (inclusive), oldest first.
+    Used to bisect when a behavior changed: every commit on this line is a state the code was really in."""
+    return git(["rev-list", "--first-parent", "--reverse", f"{start}..{end}"], cwd=repo).split()
+
+
+def commit_info(repo: Path, sha: str) -> dict:
+    out = git(["show", "-s", "--format=%H%x1f%s%x1f%b%x1f%cI", sha], cwd=repo)
+    full, subject, body, date = (out.split("\x1f") + ["", "", "", ""])[:4]
+    return {"commit": full.strip(), "subject": subject.strip(), "body": body.strip(), "date": date.strip()}

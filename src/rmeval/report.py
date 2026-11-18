@@ -1,9 +1,6 @@
-"""score.md: the human-readable scoreboard."""
+"""score.md: failures first, conservative numbers with intervals. Holdout cases show summary numbers only."""
 
 from __future__ import annotations
-
-VERDICT_LABEL = {"real_significant": "real, significant", "real_minor": "real, minor", "design_choice": "design choice",
-                 "not_a_bug": "not a bug", "unsure": "unsure"}
 
 
 def _esc(x) -> str:
@@ -14,107 +11,147 @@ def _pct(x) -> str:
     return "n/a" if x is None else f"{x * 100:.0f}%"
 
 
-def _v(counts: dict, key: str) -> int:
-    return counts.get(key, 0)
+def _ci(ci) -> str:
+    lo, hi = (ci or (None, None))
+    return "" if lo is None else f" (95% CI {lo * 100:.0f}–{hi * 100:.0f}%)"
 
 
-def render(s: dict, triage_items: list[dict], findings_by_id: dict) -> str:
-    p, k, o = s["provenance"], s["known_bugs"], s["other_findings"]
-    pa, pp = s["precision_all_findings"], s["precision_proven_findings"]
-    rm = p.get("repomedic") or {}
-    sc = s.get("spot_check") or {"status": "not done"}
-    cal = s.get("judge_calibration") or {"status": "not done"}
-    lines = [f"# RepoMedic evaluation: {s['case']}", ""]
+def _num(x) -> str:
+    return "n/a" if x is None else (f"{x:g}" if isinstance(x, (int, float)) else str(x))
+
+
+def render(s: dict) -> str:
+    p = s["provenance"]
+    holdout = s.get("split") == "holdout"
+    L = [f"# RepoMedic evaluation: {s['case']}", ""]
+    banners = []
     if p.get("fake_run"):
-        lines += ["> **PLUMBING TEST ONLY.** This run used the fake provider; these numbers say nothing about RepoMedic.", ""]
-    order = {True: "yes (verified from this workspace's git history)", False: "**NO, the order of events is broken**",
-             None: "unknown"}[p.get("key_written_after_run")]
-    spot = "not done" if sc["status"] == "not done" else (
-        f"{sc['checked']} of {sc['sampled']} sampled judge decisions checked by a person"
-        + (f", agreement {_pct(sc['agreement'])}" if sc.get("agreement") is not None else ""))
-    if cal["status"] == "done":
-        calib = (f"judges called **{cal['accepted_as_real']} of {cal['decoys']}** planted false claims real "
-                 f"({_pct(cal['acceptance_rate'])} leniency; lower is better)")
+        banners.append("**PLUMBING TEST ONLY.** The fake provider was used; these numbers say nothing about RepoMedic.")
+    if p.get("key_written_after_all_runs") is False:
+        banners.append("**ORDER OF EVENTS BROKEN:** the key was not written after every run. Do not trust this score.")
+    if not p.get("key_reviewed_by_person"):
+        banners.append("**Key not reviewed by a person.** Known bugs come from judges alone.")
+    if s["review"]["status"] != "complete":
+        banners.append(f"**Unreviewed:** the person's blind review is {s['review']['status']}. Judge-credited numbers "
+                       "rest on calibration only.")
+    if s["calibration"].get("status") != "done":
+        banners.append("**Judges uncalibrated:** precision is reported on mechanical evidence only.")
+    if s.get("memory_probe", {}).get("memorized_bugs"):
+        banners.append(f"**Possible contamination:** the model recalled {', '.join(s['memory_probe']['memorized_bugs'])} "
+                       "from memory. Recall is also shown without them.")
+    L += [f"> {b}" for b in banners] + ([""] if banners else [])
+
+    agg = s["aggregate"]
+    vs = s.get("versus_best_baseline")
+    L += ["## Summary", "| | |", "|---|---|",
+          f"| Known-bug recall, mean / worst of {p['runs_scored']} run(s) | **{_pct(agg['recall']['mean'])} / {_pct(agg['recall']['worst'])}** |",
+          f"| Precision (headline), mean / worst | **{_pct(agg['precision']['mean'])} / {_pct(agg['precision']['worst'])}** |"]
+    if vs:
+        L.append(f"| Against the best baseline (`{vs['best_baseline']}`) | RepoMedic wins **{vs['repomedic_wins']} of {vs['of']}** measures |")
+    L += [f"| Eval version / judge version | {s['eval_version']} / `{s['judge_version']}` |", ""]
+
+    for run in s["runs"]:
+        L += _variant_section(run, holdout, title=f"RepoMedic, {run['variant'].replace('repomedic#', 'run ')}")
+
+    if vs:
+        L += ["## Against the best baseline", "",
+              f"RepoMedic's worst run (`{vs['repomedic_run']}`) against the strongest baseline (`{vs['best_baseline']}`), "
+              "both scored by exactly the same rules.", "",
+              "| Measure | RepoMedic | Baseline | Better |", "|---|---|---|---|"]
+        for r in vs["rows"]:
+            L.append(f"| {r['metric']} | {_num(r['repomedic'])} | {_num(r['baseline'])} | {r['winner']} |")
+        L.append("")
+        L += ["| Baseline | Known bugs | Findings | Credited | Worth fixing | Precision | Notional cost |", "|---|---|---|---|---|---|---|"]
+        for name, b in s["baselines"].items():
+            bp, bk = b["precision"], b["known_bugs"]
+            L.append(f"| {name} | {bk['found']} of {bk['total']} | {bp['findings']} | {bp['credited']} | {bp['worth_fixing']} | "
+                     f"{_pct(bp['headline'])} | {_num(b['cost'].get('notional_usd'))} |")
+        L.append("")
+        if not holdout:
+            for name, b in s["baselines"].items():
+                L += _variant_section(b, holdout, title=f"Baseline: {name}", short=True)
+
+    L += _setup(s)
+    return "\n".join(L)
+
+
+def _variant_section(v: dict, holdout: bool, title: str, short: bool = False) -> list[str]:
+    k, pr, f = v["known_bugs"], v["precision"], v["failures"]
+    L = [f"## {title}", ""]
+    if not short:
+        L += ["### Failures", ""]
+        L.append(f"- **Missed known bugs: {len(f['missed_known_bugs'])} of {k['total']}**")
+        if not holdout:
+            for b in f["missed_known_bugs"]:
+                L.append(f"  - {b['id']}{' (disputed)' if b['disputed'] else ''} `{', '.join(b['units'])}`: "
+                         f"{_esc(b['wrong_behavior'])[:200]}. Why: {b['missed_reason']}")
+        L.append(f"- **False Proven labels (failed audit, counted twice): {len(f['false_proven'])}**")
+        if not holdout:
+            for x in f["false_proven"]:
+                L.append(f"  - `{x['where']}` {x['finding_id']}: {_esc(x['audit'])}")
+        L.append(f"- **False alarms: {len(f['false_alarms'])}** "
+                 f"({sum(1 for x in f['false_alarms'] if x['label'] == 'Proven')} of them labeled Proven)")
+        if not holdout:
+            for x in f["false_alarms"][:40]:
+                L.append(f"  - `{x['where']}` [{x['label']}] {_esc(x['claim'])[:160]}: {_esc(x['why'])}")
+        L.append(f"- Unverified claims (nobody could establish them): {len(f['unverified'])}")
+        L.append(f"- Vague findings (no concrete trigger/behavior): {len(f['vague'])}")
+        L.append(f"- Duplicates (same root cause, counted once): {len(f['duplicates'])}")
+        if f.get("discarded_real_bugs"):
+            L.append(f"- Real bugs RepoMedic itself labeled Disproven: {len(f['discarded_real_bugs'])}")
+        L.append("")
+    L += ["### Numbers", "| Measure | Result |", "|---|---|",
+          f"| Known bugs found | **{k['found']} of {k['total']}** ({_pct(k['recall'])}){_ci(k['recall_ci'])} |",
+          f"| … proven mechanically (fails before the fix, passes after) | {k['found_by_replay']} |",
+          f"| … recall without bugs the model recalled from memory | {_pct(k['recall_without_memorized'])} |",
+          f"| Findings | {pr['findings']} (+{pr['false_proven']} false-Proven penalty) |",
+          f"| Credited unique defects | {pr['credited']} (by: {', '.join(f'{g} {n}' for g, n in pr['credited_by'].items()) or 'none'}) |",
+          f"| **Precision, headline** ({pr['headline_basis']}) | **{_pct(pr['headline'])}** |",
+          f"| Precision raw / leniency-corrected / mechanical evidence only | {_pct(pr['raw'])}{_ci(pr['raw_ci'])} / "
+          f"{_pct(pr['corrected'])} / {_pct(pr['evidence_only'])} |",
+          f"| Worth-fixing precision raw / corrected | {_pct(pr['worth_fixing_raw'])} / {_pct(pr['worth_fixing_corrected'])} |"]
+    if v.get("proof_audit"):
+        a = v["proof_audit"]
+        L.append(f"| Proof audit of Proven findings | {a.get('passed', 0)} passed ({a.get('function_removal_checked', 0)} with the "
+                 f"function-removal check), {a.get('failed', 0)} failed, {a.get('not_audited', 0)} not audited, of {a['proven']} |")
+    if v.get("coverage"):
+        c = v["coverage"]
+        L.append(f"| Coverage (rmeval's inventory) | {c['inspected']} of {c['units']} functions inspected; "
+                 f"{c['not_inventoried']} not inventoried by RepoMedic, {c['not_inspected']} not inspected |")
+    L.append(f"| Notional cost | {_num(v['cost'].get('notional_usd'))} USD |")
+    L.append("")
+    if not holdout and not short:
+        L += ["### Known bugs", "| Bug | Function | Wrong behavior | Result |", "|---|---|---|---|"]
+        for b in k["bugs"]:
+            flag = (" (disputed)" if b["disputed"] else "") + (" (recalled from memory)" if b["memorized"] else "")
+            res = (f"found ({b['found_by']}; {b['best_label'] or ''})" if b["found"] else f"missed: {_esc(b['missed_reason'])}")
+            L.append(f"| {b['id']}{flag} | `{', '.join(b['units'])}` | {_esc(b['wrong_behavior'])[:200]} | {res} |")
+        L.append("")
+    return L
+
+
+def _setup(s: dict) -> list[str]:
+    p, cal, rv = s["provenance"], s["calibration"], s["review"]
+    rm = p.get("repomedic") or {}
+    L = ["## Setup and checks",
+         f"- Repository: {p['repo']}; scanned `{p['release']}`; known bugs from fixes up to `{p['fixes_until']}`; "
+         f"latest `{p['latest']}`; split **{s['split']}**; kind {s['kind']}",
+         f"- RepoMedic commit `{(rm.get('commit') or 'unknown')[:12]}`" + (" (with uncommitted changes)" if rm.get("dirty") else "")
+         + f", model `{p.get('model')}`, runs {p['runs_scored']} of {p['runs_declared']} declared",
+         f"- Key: {p['key_written_by']}; written after every run: {p['key_written_after_all_runs']}; "
+         f"reviewed by a person: {'yes' if p['key_reviewed_by_person'] else '**no**'}; {s['excluded_commits']} commits excluded",
+         f"- Judge models: {', '.join(p.get('judge_models') or []) or 'n/a'}"]
+    if cal.get("status") == "done":
+        fa, it, kb = cal.get("false_accept", {}), cal.get("intended", {}), cal.get("known_bug", {})
+        L.append(f"- Calibration: judges credited **{fa.get('credited')} of {fa.get('n')}** planted non-defects "
+                 f"({_pct(fa.get('rate'))}{_ci(fa.get('ci'))}); of these, intended behavior {it.get('credited')} of {it.get('n')}; "
+                 f"known bugs credited {kb.get('credited')} of {kb.get('n')}")
     else:
-        calib = cal["status"]
-    decisions = ", ".join(f"{who}: {n}" for who, n in sorted(s.get("decisions_by", {}).items()))
-    v = o["verdicts"]
-    lines += [
-        "## Setup",
-        f"- Repository: {p['repo']}",
-        f"- Scanned release: `{p['release']}`; known bugs = fixes up to `{p['fixes_until']}`; latest = `{p['latest']}`",
-        f"- RepoMedic commit: `{(rm.get('commit') or 'unknown')[:12]}`" + (" (with uncommitted changes)" if rm.get("dirty") else ""),
-        f"- Run: `{p['run_id']}`, model `{p.get('model')}`",
-        f"- Answer key written by: {p.get('key_written_by')}; written after the run and locked before comparison: {order}",
-        f"- Decisions by: {decisions or 'n/a'}",
-        f"- Judge calibration (decoys): {calib}",
-        f"- Human spot-check: {spot}",
-        f"- Coverage: {s['coverage']['units_inspected']} of {s['coverage']['units_inventoried']} functions inspected",
-        "",
-        "## Headline",
-        "| Measure | Result |",
-        "|---|---|",
-        f"| Known bugs found | **{k['found']} of {k['total']}** ({_pct(k['recall'])}) |",
-        f"| … of which Proven | {k['found_proven']} (+{k['found_proven_star']} Proven*) |",
-        f"| … confirmed mechanically (experiment passes on the maintainers' fix) | {k.get('confirmed_by_replay', 0)} |",
-        f"| … found but not yet proven / disproven | {k['found_not_yet_proven']} / {k['found_but_disproven']} |",
-        f"| Other findings | {o['total']} |",
-        f"| … real, significant / real, minor | {_v(v, 'real_significant')} / {_v(v, 'real_minor')} |",
-        f"| … design choice / not a bug / unsure | {_v(v, 'design_choice')} / {_v(v, 'not_a_bug')} / {_v(v, 'unsure')} |",
-        f"| … fixed later, confirmed by replay | {o.get('fixed_later_confirmed_by_replay', 0)} |",
-        f"| … judges disagreed (counted as unsure) | {o.get('judges_disagreed', 0)} |",
-        f"| **Precision: any real defect** | **{_pct(pa['precision_any_defect'])}** ({pa['real']} real, {pa['false_alarms']} false, {pa['unsure']} unsure) |",
-        f"| **Precision: worth fixing** (known bugs + significant) | **{_pct(pa['precision_worth_fixing'])}** |",
-    ]
-    if pp:
-        lines.append(f"| Proven findings: any defect / worth fixing / false alarms | {_pct(pp['precision_any_defect'])} / "
-                     f"{_pct(pp['precision_worth_fixing'])} / **{o['proven_false_alarms']}** |")
-    lines += [f"| Fix commits excluded by the rules | {s['excluded_commits']} |", ""]
-
-    b = s.get("baseline")
-    if b:
-        lines += ["## Compared with a plain prompt", ""]
-        if b.get("status") != "scored":
-            lines += [f"Baseline: {b.get('status')}", ""]
-        else:
-            bk, bp, bm = b["known_bugs"], b["precision_all_findings"], b.get("meta", {})
-            lines += [
-                f"Baseline: the same model (`{bm.get('model')}`) asked to \"find the bugs\" in each file, with no RepoMedic method. "
-                "Both are judged by the same judges; only RepoMedic has sandbox proofs and replay.",
-                "",
-                "| | RepoMedic | Plain prompt |",
-                "|---|---|---|",
-                f"| Known bugs found | {k['found']} of {k['total']} | {bk['found']} of {bk['total']} |",
-                f"| Findings reported | {pa['findings']} | {bp['findings']} |",
-                f"| Real defects (any) | {pa['real']} | {bp['real']} |",
-                f"| Worth fixing (known + significant) | {pa['real_significant']} | {bp['real_significant']} |",
-                f"| False alarms | {pa['false_alarms']} | {bp['false_alarms']} |",
-                f"| Precision: any defect | {_pct(pa['precision_any_defect'])} | {_pct(bp['precision_any_defect'])} |",
-                f"| Precision: worth fixing | {_pct(pa['precision_worth_fixing'])} | {_pct(bp['precision_worth_fixing'])} |",
-                f"| Findings proven by running code | {pp['findings'] if pp else 'n/a'} | 0 |",
-                "",
-            ]
-            if bm.get("after_key_locked"):
-                lines += ["Note: this baseline ran after the answer key was locked. Its prompts contain only the scanned "
-                          "release's files, so it could not see the key.", ""]
-
-    lines += ["## Known bugs", "| Bug | Function | Wrong behavior | Result |", "|---|---|---|---|"]
-    for bug in s["bugs"]:
-        if bug["found"]:
-            result = f"found: {bug['best_label']}" + (" (confirmed by replay)" if bug.get("confirmed_by_replay") else "")
-        else:
-            result = f"missed: {_esc(bug['missed_reason'])}"
-        lines.append(f"| {bug['id']} | `{', '.join(bug['units'])}` | {_esc(bug['wrong_behavior'])} | {result} |")
-    lines += ["", "## Other findings", "| Where | Finding | Label | Verdict | Status | Decided by | Note |",
-              "|---|---|---|---|---|---|---|"]
-    order_key = {"real_significant": 0, "real_minor": 1, "unsure": 2, "design_choice": 3, "not_a_bug": 4}
-    for t in sorted(triage_items, key=lambda i: order_key.get(i.get("verdict"), 9)):
-        verdict = VERDICT_LABEL.get(t.get("verdict"), t.get("verdict"))
-        if t.get("judges_disagreed"):
-            verdict += " (judges disagreed)"
-        if t.get("replay_fixed"):
-            verdict += "; replay: fixed later"
-        lines.append(f"| `{t['where']}` | {_esc(t['finding'])} | {t['finding_label']} | {verdict} | {t.get('status')} | "
-                     f"{t.get('decided_by') or ''} | {_esc(t.get('note', ''))[:400]} |")
-    lines.append("")
-    return "\n".join(lines)
+        L.append(f"- Calibration: {cal.get('status')}")
+    L.append(f"- Person's blind review: {rv['status']}" + (f", {rv['done']} of {rv['sampled']} done; agreement "
+                                                         f"{_pct(rv.get('agreement'))}, kappa {_num(rv.get('kappa'))}"
+                                                         if rv['status'] != 'not done' else ""))
+    mp = s.get("memory_probe", {})
+    L.append(f"- Memory probe: {mp.get('status') or ('recalled: ' + (', '.join(mp.get('memorized_bugs') or []) or 'nothing specific'))}")
+    L.append("")
+    return L

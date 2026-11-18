@@ -1,20 +1,11 @@
-"""Score findings against the locked answer key.
+"""Score a case under eval v2: adversarial defaults, conservative numbers, failures first.
 
-Two decision files per variant ("repomedic" in the workspace root, "baseline" in baseline/), and every
-decision records who made it (`decided_by`):
-- matches.json: for each known bug, every finding in the same function: is it the SAME bug?
-- triage.json: every other finding: how real is it (verdict) and is it still there (status)?
-
-Verdicts (strictest useful scale):
-  real_significant  a real bug a caller would hit in normal use (wrong result, crash, hang, data loss, security)
-  real_minor        a real defect with low impact (annotations, repr/log text, dev tooling, cosmetic)
-  design_choice     deliberate or reasonable behavior, even if debatable
-  not_a_bug         the claim is wrong or misreads the code
-  unsure            undecided, or the judges disagreed
-Status: still_present / fixed_later / unknown.
-
-Evidence order: replay (mechanical) > judges (two independent votes) > person. Scoring never guesses:
-anything undecided stops it with NeedsInput.
+- Credit only with evidence (see assess.py). Unsure, disputed, vague and unverified findings count AGAINST the
+  variant: precision is credited unique defects / ALL findings.
+- A false Proven label (failed audit) counts twice in the denominator.
+- Judge leniency, measured on planted items, is charged against judge-credited findings using the upper
+  confidence bound of the false-acceptance rate.
+- Coverage and misses use rmeval's own inventory, not RepoMedic's.
 """
 
 from __future__ import annotations
@@ -24,26 +15,16 @@ from collections import Counter
 from pathlib import Path
 
 from . import gitops
-from .workspace import load_case, read_json, utcnow, write_json
-
-PROVEN = {"reproduced", "confirmed"}
-DISPROVEN = {"not_reproduced"}
-REAL = {"real_significant", "real_minor"}
-FALSE = {"design_choice", "not_a_bug"}
-VERDICTS = REAL | FALSE | {"unsure"}
-STATUSES = {"still_present", "fixed_later", "unknown"}
+from . import judges as J
+from .assess import Variant, apply_review_and_credit, calibration_summary, label
+from .inventory import containing
+from .stats import corrected_true_count, wilson
+from .version import EVAL_VERSION, judge_version
+from .workspace import load_case, own_units, read_json, results_dir, utcnow, variant_names, write_json
 
 
 class NeedsInput(Exception):
-    """Scoring paused: a judgment file needs filling in."""
-
-
-def label(f: dict) -> str:
-    if f.get("status") in PROVEN:
-        return "Proven*" if f.get("proof_qualifier") else "Proven"
-    if f.get("status") in DISPROVEN:
-        return "Disproven"
-    return "Not yet proven"
+    """Scoring paused: decisions are missing."""
 
 
 def _latest_inspections(results: Path) -> dict[str, dict]:
@@ -59,293 +40,311 @@ def _latest_inspections(results: Path) -> dict[str, dict]:
     return latest
 
 
-def snippet_hint(hist: Path, latest_sha: str, f: dict) -> str:
-    text = gitops.show_file(hist, latest_sha, f["file_path"])
-    if text is None:
-        return "file no longer exists in the latest version"
-    lines = {ln.strip() for ln in text.splitlines()}
-    snippet = [ln.strip() for ln in f.get("code_snippet", "").splitlines() if ln.strip()]
-    if snippet and all(s in lines for s in snippet):
-        return "flagged code is still present, unchanged, in the latest version"
-    return "flagged code has changed or gone in the latest version"
-
-
-def _missed_reason(units: list[str], snapshot: dict, inspections: dict, unit_findings: dict) -> str:
-    inventoried = {u["unit_id"] for u in snapshot.get("units", [])}
-    selected = set(snapshot.get("selected_unit_ids") or inventoried)
-    reasons = []
+def coverage(ws: Path, results: Path) -> dict:
+    """Map rmeval's units to RepoMedic's inventory and inspections. Returns per-unit status + counts."""
+    units = own_units(ws)["units"]
+    snap = read_json(results / "snapshot.json")
+    rm_units = snap.get("units", [])
+    selected = set(snap.get("selected_unit_ids") or [u["unit_id"] for u in rm_units])
+    insp = _latest_inspections(results)
+    status = {}
     for u in units:
-        if u not in inventoried:
-            reasons.append("not inventoried")
-        elif u not in selected:
-            reasons.append("outside the scan's scope (--max-units)")
-        elif u not in inspections or inspections[u].get("inspection_status") != "completed":
-            status = inspections.get(u, {}).get("inspection_status", "never checked")
-            reasons.append(f"function not inspected ({status})")
-        elif unit_findings.get(u):
-            reasons.append("inspected; flagged a different problem in this function")
+        hits = [r for r in rm_units if r["source_path"] == u["source_path"]
+                and r["start_line"] <= u["def_line"] <= r["end_line"]]
+        hits.sort(key=lambda r: (r.get("kind") == "chunk", r["end_line"] - r["start_line"]))
+        if not hits:
+            status[u["unit_id"]] = "not inventoried by RepoMedic"
+        elif hits[0]["unit_id"] not in selected:
+            status[u["unit_id"]] = "outside RepoMedic's scan scope"
+        elif insp.get(hits[0]["unit_id"], {}).get("inspection_status") != "completed":
+            status[u["unit_id"]] = f"not inspected ({insp.get(hits[0]['unit_id'], {}).get('inspection_status', 'never checked')})"
         else:
-            reasons.append("inspected; no finding in this function")
+            status[u["unit_id"]] = "inspected"
+    c = Counter(status.values())
+    return {"units": len(units), "inspected": c.get("inspected", 0),
+            "not_inventoried": c.get("not inventoried by RepoMedic", 0),
+            "not_inspected": sum(n for s, n in c.items() if s.startswith("not inspected") or s.startswith("outside")),
+            "status": status}
+
+
+def _review(ws: Path) -> dict | None:
+    p = ws / "review.json"
+    return read_json(p) if p.exists() else None
+
+
+def summarize(ws: Path, v: Variant, cal: dict, review: dict | None, memorized: set[str]) -> dict:
+    undecided = [fid for fid, r in v.d["findings"].items() if r.get("gate") and r.get("claim") is None]
+    if len(v.d["findings"]) < len(v.findings) or undecided or "dedup" not in v.d:
+        raise NeedsInput(f"{v.name}: not fully assessed; run `rmeval judge`")
+    apply_review_and_credit(v, review)
+    v.save()
+    recs = {f["finding_id"]: v.rec(f["finding_id"]) for f in v.findings}
+    audit = v.replays.get("audit", {})
+    false_proven = sorted(fid for fid, a in audit.items() if a.get("result") == "failed")
+    n = len(v.findings)
+    denom = n + len(false_proven)  # a false Proven counts twice
+
+    credited = [fid for fid, r in recs.items() if r.get("credited")]
+    groups = Counter(r["evidence"]["group"] for r in recs.values() if r.get("credited"))
+    worth = [fid for fid in credited if recs[fid].get("worth_fixing")]
+    worth_groups = Counter(recs[fid]["evidence"]["group"] for fid in worth)
+
+    # leniency correction
+    fa = (cal.get("false_accept") or {}).get("ci", (None, None))[1] if cal.get("status") == "done" else None
+    fi = (cal.get("intended") or {}).get("ci", (None, None))[1] if cal.get("status") == "done" else None
+    if cal.get("status") == "done" and fi is None:
+        fi = fa
+    judged_claims = [fid for fid, r in recs.items() if r.get("gate") and str(r.get("final_claim_by", "")).startswith("judges")]
+    judged_defects_sb = [fid for fid, r in recs.items()
+                         if r.get("final_claim_by") == "sandbox (audited)" and str(r.get("final_defect_by", "")).startswith("judges")]
+    rj = corrected_true_count(groups.get("judges", 0), len(judged_claims), fa)
+    rs = corrected_true_count(groups.get("sandbox+judges", 0), len(judged_defects_sb), fi)
+    hard = groups.get("mechanical", 0) + groups.get("person", 0)
+    corrected = None if rj is None or rs is None else round(hard + rj + rs, 2)
+
+    def scale(count: int, r: float | None, a: int) -> float:
+        return 0.0 if not a or r is None else count * r / a
+
+    worth_corrected = None if corrected is None else round(
+        worth_groups.get("mechanical", 0) + worth_groups.get("person", 0)
+        + scale(worth_groups.get("judges", 0), rj, groups.get("judges", 0))
+        + scale(worth_groups.get("sandbox+judges", 0), rs, groups.get("sandbox+judges", 0)), 2)
+
+    def pct(k):
+        return None if k is None or not denom else round(k / denom, 3)
+
+    precision = {
+        "findings": n, "false_proven": len(false_proven), "denominator": denom,
+        "credited": len(credited), "credited_by": dict(groups), "worth_fixing": len(worth),
+        "raw": pct(len(credited)), "raw_ci": wilson(len(credited), denom),
+        "corrected": pct(corrected), "corrected_count": corrected,
+        "evidence_only": pct(groups.get("mechanical", 0)),
+        "worth_fixing_raw": pct(len(worth)), "worth_fixing_corrected": pct(worth_corrected),
+        "worth_fixing_corrected_count": worth_corrected,
+        "headline": pct(corrected) if corrected is not None else pct(groups.get("mechanical", 0)),
+        "headline_basis": "leniency-corrected" if corrected is not None else "mechanical evidence only (judges uncalibrated)",
+    }
+
+    # known bugs
+    cov = coverage(ws, v.results) if v.is_rm else None
+    bugs = []
+    for b in v.key["bugs"]:
+        ms = [m for m in v.d["matches"].values() if m["bug_id"] == b["id"] and m.get("final_same_bug")
+              and recs[m["finding_id"]].get("gate") and recs[m["finding_id"]].get("final_claim") != "false"]
+        found = bool(ms)
+        hits = [v.by_id[m["finding_id"]] for m in ms]
+        by = "replay" if any(m["final_by"] == "replay:differential" for m in ms) else (ms[0]["final_by"] if ms else None)
+        reason = None
+        if not found:
+            reason = _missed_reason(ws, v, b, cov)
+        bugs.append({"id": b["id"], "units": b["units"], "wrong_behavior": b["wrong_behavior"], "commit": b["commit"],
+                     "disputed": b.get("disputed", False), "memorized": b["id"] in memorized,
+                     "found": found, "found_by": by, "finding_ids": [h["finding_id"] for h in hits],
+                     "best_label": next((lab for lab in ("Proven", "Proven*", "Not yet proven", "Disproven")
+                                         if lab in [label(h) for h in hits]), None) if v.is_rm and hits else None,
+                     "missed_reason": reason})
+    total = len(bugs)
+    nfound = sum(1 for b in bugs if b["found"])
+    clean = [b for b in bugs if not b["memorized"]]
+    known = {"total": total, "found": nfound, "recall": round(nfound / total, 3) if total else None,
+             "recall_ci": wilson(nfound, total),
+             "found_by_replay": sum(1 for b in bugs if b["found_by"] == "replay"),
+             "disputed": sum(1 for b in bugs if b["disputed"]),
+             "recall_without_memorized": round(sum(b["found"] for b in clean) / len(clean), 3) if clean else None,
+             "memorized": sum(1 for b in bugs if b["memorized"]), "bugs": bugs}
+
+    # failures, worst first
+    false_alarms = []
+    for f in v.findings:
+        r = recs[f["finding_id"]]
+        if r.get("credited") or r.get("duplicate_of") or not r.get("gate"):
+            continue
+        if r.get("final_claim") == "false" or (r.get("final_claim") == "true" and r.get("final_defect") not in J.REAL):
+            false_alarms.append(_brief(f, r, v))
+    false_alarms.sort(key=lambda x: (x["label"] != "Proven", x["where"]))
+    failures = {
+        "missed_known_bugs": [b for b in bugs if not b["found"]],
+        "false_proven": [{**_brief(v.by_id[fid], recs[fid], v), "audit": audit[fid]["why"]} for fid in false_proven],
+        "false_alarms": false_alarms,
+        "unverified": [_brief(f, recs[f["finding_id"]], v) for f in v.findings
+                       if recs[f["finding_id"]].get("gate") and recs[f["finding_id"]].get("final_claim") == "unknown"],
+        "vague": [_brief(f, recs[f["finding_id"]], v) for f in v.findings if not recs[f["finding_id"]].get("gate")],
+        "duplicates": [_brief(f, recs[f["finding_id"]], v) for f in v.findings if recs[f["finding_id"]].get("duplicate_of")],
+        "discarded_real_bugs": [_brief(f, recs[f["finding_id"]], v) for f in v.findings
+                                if v.is_rm and label(f) == "Disproven" and recs[f["finding_id"]].get("credited")],
+    }
+    audits = Counter(a.get("result") for a in audit.values())
+    out = {"variant": v.name, "known_bugs": known, "precision": precision, "failures": failures,
+           "proof_audit": {"proven": sum(1 for f in v.findings if label(f).startswith("Proven")), **dict(audits),
+                           "function_removal_checked": sum(1 for a in audit.values() if a.get("sentinel_checked"))}
+           if v.is_rm else None,
+           "coverage": {k: cov[k] for k in ("units", "inspected", "not_inventoried", "not_inspected")} if cov else None,
+           "cost": _cost(ws, v)}
+    return out
+
+
+def _brief(f: dict, r: dict, v: Variant) -> dict:
+    return {"finding_id": f["finding_id"], "where": f"{f['file_path']}:{f.get('line_number')}",
+            "label": label(f) if v.is_rm else "baseline", "claim": (f.get("description") or "")[:240],
+            "why": r.get("uncredited_reason") or "", "claim_by": r.get("final_claim_by"), "defect": r.get("final_defect")}
+
+
+def _missed_reason(ws: Path, v: Variant, b: dict, cov: dict | None) -> str:
+    units = own_units(ws)["units"]
+    in_units = [f for f in v.findings
+                if {u["unit_id"] for u in containing(units, f["file_path"], int(f.get("line_number") or 0))} & set(b["units"])]
+    reasons = []
+    for u in b["units"]:
+        st = cov["status"].get(u, "unknown") if cov else "n/a"
+        if cov and st != "inspected":
+            reasons.append(st)
+        elif in_units:
+            reasons.append("a different (or uncredited) finding in this function: wrong cause in the right place")
+        else:
+            reasons.append("inspected; no finding in this function" if cov else "no finding in this function")
     return "; ".join(sorted(set(reasons)))
 
 
-# ---------------------------------------------------------------- loading one variant
-
-class Loaded:
-    """Everything needed to judge/score one variant: 'repomedic' (results/) or 'baseline' (baseline/)."""
-
-    def __init__(self, ws: Path, variant: str = "repomedic"):
-        self.ws, self.variant = ws, variant
-        self.case = load_case(ws)
-        if not gitops.is_committed_and_clean(ws, "key.json"):
-            raise RuntimeError("the answer key isn't locked; run `rmeval lock-key` first (and don't edit it afterwards)")
-        self.key = read_json(ws / "key.json")
-        if variant == "repomedic":
-            if not gitops.is_committed_and_clean(ws, "results/run.json"):
-                raise RuntimeError("no saved, committed RepoMedic results; run `rmeval run` first")
-            results = ws / "results"
-            self.findings = read_json(results / "findings.json")
-            self.snapshot = read_json(results / "snapshot.json")
-            self.inspections = _latest_inspections(results)
-            self.out = ws
-            rp = ws / "replays.json"
-            self.replays = read_json(rp) if rp.exists() else {"fix": {}, "latest": {}}
-        elif variant == "baseline":
-            bp = ws / "baseline" / "findings.json"
-            if not bp.exists():
-                raise RuntimeError("no baseline findings; run `rmeval baseline` first")
-            self.findings = read_json(bp)
-            self.snapshot = read_json(ws / "inventory.json")
-            self.inspections = {u["unit_id"]: {"inspection_status": "completed"} for u in self.snapshot.get("units", [])}
-            self.out = ws / "baseline"
-            self.replays = {"fix": {}, "latest": {}}
-        else:
-            raise ValueError(variant)
-        self.by_id = {f["finding_id"]: f for f in self.findings}
-        self.units = {u["unit_id"]: u for u in self.snapshot.get("units", [])}
-        self.unit_findings: dict[str, list[dict]] = {}
-        for f in self.findings:
-            self.unit_findings.setdefault(f["unit_id"], []).append(f)
+def _cost(ws: Path, v: Variant) -> dict:
+    if v.is_rm:
+        run = read_json(v.results / "run.json")
+        return {"notional_usd": run.get("notional_cost_usd"), "basis": "RepoMedic run.json (scan + verification)"}
+    meta = read_json(v.dir / "meta.json") if (v.dir / "meta.json").exists() else {}
+    return {"notional_usd": meta.get("cost_usd"), "calls": meta.get("calls"), "basis": "baseline meta.json"}
 
 
-def ensure_matches(d: Loaded) -> dict:
-    """One pair per (known bug, finding in the same function). Replay decides a pair mechanically when the
-    saved experiment shows the maintainers' fix changed exactly the flagged behavior."""
-    path = d.out / "matches.json"
-    m = read_json(path) if path.exists() else {
-        "instructions": "For each pair set same_bug to true only if the finding describes the SAME wrong behavior as "
-                        "the known bug (rules.md). Record who decided in decided_by and add a short note.",
-        "pairs": [],
-    }
-    have = {(p["bug_id"], p["finding_id"]) for p in m["pairs"]}
-    for b in d.key["bugs"]:
-        for u in b["units"]:
-            for f in d.unit_findings.get(u, []):
-                if (b["id"], f["finding_id"]) not in have:
-                    m["pairs"].append({
-                        "bug_id": b["id"], "bug_commit": b["commit"], "bug_wrong_behavior": b["wrong_behavior"],
-                        "finding_id": f["finding_id"], "finding": f["description"], "finding_trigger": f.get("trigger", ""),
-                        "where": f"{f['file_path']}:{f['line_number']}", "finding_label": label(f),
-                        "same_bug": None, "note": "", "decided_by": None,
-                    })
-    for p in m["pairs"]:
-        rec = d.replays["fix"].get(f"{p['bug_id']}:{p['finding_id']}")
-        p["replay_against_fix"] = rec["outcome"] if rec else None
-        if p["same_bug"] is None and rec and rec["outcome"] == "fixed":
-            p.update(same_bug=True, decided_by="replay",
-                     note=f"saved experiment re-run on the fix commit: bug input now behaves correctly ({rec.get('bug_observed', '')})")
-    write_json(path, m)
-    return m
-
-
-def ensure_triage(d: Loaded, matched: set[str]) -> dict:
-    """Every finding that isn't a known bug. Replay against the latest code marks `replay_fixed` (the bug input
-    now behaves as the finding said it should): evidence the defect was real and was fixed later."""
-    path = d.out / "triage.json"
-    t = read_json(path) if path.exists() else {
-        "instructions": "verdict: real_significant | real_minor | design_choice | not_a_bug | unsure; status: "
-                        "still_present | fixed_later | unknown. Judge from the code; hints are only clues.",
-        "items": [],
-    }
-    t["items"] = [i for i in t["items"] if i["finding_id"] not in matched]
-    have = {i["finding_id"] for i in t["items"]}
-    hist = d.ws / "history"
-    for f in d.findings:
-        if f["finding_id"] in matched or f["finding_id"] in have:
+def _judge_version(ws: Path) -> tuple[str, list[str]]:
+    models = set()
+    for p in (ws / "judgments").rglob("*.json") if (ws / "judgments").exists() else []:
+        if "archive" in p.parts:
             continue
-        t["items"].append({
-            "finding_id": f["finding_id"], "where": f"{f['file_path']}:{f['line_number']}",
-            "finding": f["description"], "trigger": f.get("trigger", ""),
-            "expected": f.get("expected_behavior", ""), "actual": f.get("predicted_actual_behavior", ""),
-            "finding_label": label(f),
-            "hint": snippet_hint(hist, d.case.latest_sha, f) if hist.is_dir() else "history/ missing",
-            "verdict": None, "status": None, "note": "", "decided_by": None,
-        })
-    for i in t["items"]:
-        rec = d.replays["latest"].get(i["finding_id"])
-        i["replay_against_latest"] = rec["outcome"] if rec else None
-        i["replay_fixed"] = bool(rec and rec["outcome"] == "fixed")
-        if i["replay_fixed"]:
-            i["status"] = "fixed_later"
-    write_json(path, t)
-    return t
-
-
-def matched_ids(m: dict) -> set[str]:
-    return {p["finding_id"] for p in m["pairs"] if p["same_bug"] is True}
-
-
-def is_real(i: dict) -> bool:
-    return i.get("verdict") in REAL or bool(i.get("replay_fixed"))
-
-
-def is_false(i: dict) -> bool:
-    return i.get("verdict") in FALSE and not i.get("replay_fixed")
-
-
-# ---------------------------------------------------------------- compute one variant
-
-def compute(d: Loaded) -> tuple[dict, list[dict]]:
-    m = ensure_matches(d)
-    undecided = [p for p in m["pairs"] if p.get("same_bug") not in (True, False)]
-    if undecided:
-        raise NeedsInput(f"{d.variant} matches.json: {len(undecided)} pair(s) need same_bug true/false")
-    matched = matched_ids(m)
-    t = ensure_triage(d, matched)
-    bad = [i for i in t["items"] if i.get("verdict") not in VERDICTS or i.get("status") not in STATUSES]
-    if bad:
-        raise NeedsInput(f"{d.variant} triage.json: {len(bad)} finding(s) need a verdict and status")
-
-    bugs_out = []
-    for b in d.key["bugs"]:
-        pairs = [p for p in m["pairs"] if p["bug_id"] == b["id"] and p["same_bug"] is True]
-        hits = [d.by_id[p["finding_id"]] for p in pairs]
-        labels = [label(f) for f in hits]
-        best = next((lab for lab in ("Proven", "Proven*", "Not yet proven", "Disproven") if lab in labels), None)
-        bugs_out.append({
-            "id": b["id"], "units": b["units"], "wrong_behavior": b["wrong_behavior"], "commit": b["commit"],
-            "found": bool(hits), "best_label": best, "finding_ids": [f["finding_id"] for f in hits],
-            "confirmed_by_replay": any(p.get("replay_against_fix") == "fixed" for p in pairs),
-            "missed_reason": None if hits else _missed_reason(b["units"], d.snapshot, d.inspections, d.unit_findings),
-        })
-    n = len(bugs_out)
-    found = [b for b in bugs_out if b["found"]]
-    items = {i["finding_id"]: i for i in t["items"]}
-
-    def precision(fids: list[str]) -> dict:
-        real = [fid for fid in fids if fid in matched or is_real(items.get(fid, {}))]
-        significant = [fid for fid in fids if fid in matched or items.get(fid, {}).get("verdict") == "real_significant"]
-        false = [fid for fid in fids if fid not in matched and is_false(items.get(fid, {}))]
-        judged = len(real) + len(false)
-        return {"findings": len(fids), "real": len(real), "real_significant": len(significant), "false_alarms": len(false),
-                "unsure": len(fids) - judged,
-                "precision_any_defect": round(len(real) / judged, 3) if judged else None,
-                "precision_worth_fixing": round(len(significant) / judged, 3) if judged else None}
-
-    all_ids = [f["finding_id"] for f in d.findings]
-    proven_ids = [f["finding_id"] for f in d.findings if label(f).startswith("Proven")]
-    others = t["items"]
-    summary = {
-        "known_bugs": {
-            "total": n, "found": len(found),
-            "found_proven": sum(1 for b in found if b["best_label"] == "Proven"),
-            "found_proven_star": sum(1 for b in found if b["best_label"] == "Proven*"),
-            "found_not_yet_proven": sum(1 for b in found if b["best_label"] == "Not yet proven"),
-            "found_but_disproven": sum(1 for b in found if b["best_label"] == "Disproven"),
-            "confirmed_by_replay": sum(1 for b in found if b["confirmed_by_replay"]),
-            "recall": round(len(found) / n, 3) if n else None,
-        },
-        "other_findings": {
-            "total": len(others),
-            "verdicts": dict(Counter(i["verdict"] for i in others)),
-            "status_of_real": dict(Counter(i["status"] for i in others if is_real(i))),
-            "fixed_later_confirmed_by_replay": sum(1 for i in others if i.get("replay_fixed")),
-            "judges_disagreed": sum(1 for i in others if i.get("judges_disagreed")),
-            "replay_contradicted_judges": sum(1 for i in others if i.get("replay_fixed") and i.get("verdict") in FALSE),
-            "proven_false_alarms": sum(1 for fid in proven_ids if fid not in matched and is_false(items.get(fid, {}))),
-        },
-        "precision_all_findings": precision(all_ids),
-        "precision_proven_findings": precision(proven_ids) if d.variant == "repomedic" else None,
-        "decisions_by": dict(Counter([p.get("decided_by") or "unrecorded" for p in m["pairs"]]
-                                     + [i.get("decided_by") or "unrecorded" for i in others])),
-        "bugs": bugs_out,
-    }
-    return summary, others
-
-
-def score(ws: Path) -> dict:
-    d = Loaded(ws, "repomedic")
-    main, others = compute(d)
-
-    baseline = None
-    if (ws / "baseline" / "findings.json").exists():
         try:
-            b_summary, _ = compute(Loaded(ws, "baseline"))
-            meta = read_json(ws / "baseline" / "meta.json") if (ws / "baseline" / "meta.json").exists() else {}
-            baseline = {"status": "scored", "meta": meta, **b_summary}
-        except NeedsInput as e:
-            baseline = {"status": f"not fully judged ({e})"}
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        j = rec.get("judge") or {}
+        for m in j.get("resolved") or [j.get("model")]:
+            if m:
+                models.add(m)
+    prompts = {k: getattr(J, k) for k in dir(J) if k.endswith(("_SYSTEM", "_SCHEMA"))}
+    prompts = {k: v if isinstance(v, str) else json.dumps(v, sort_keys=True) for k, v in prompts.items()}
+    return judge_version(prompts, sorted(models)), sorted(models)
+
+
+def _compare(rm_runs: list[dict], baselines: dict[str, dict]) -> dict | None:
+    if not baselines or not rm_runs:
+        return None
+    worst = min(rm_runs, key=lambda s: (s["precision"]["worth_fixing_corrected_count"] or s["precision"]["worth_fixing"],
+                                        s["known_bugs"]["found"]))
+
+    def worth(s):
+        p = s["precision"]
+        return p["worth_fixing_corrected_count"] if p["worth_fixing_corrected_count"] is not None else p["worth_fixing"]
+
+    def prec(s):
+        return s["precision"]["headline"] or 0.0
+
+    def cost_per(s):
+        c, w = s["cost"].get("notional_usd"), worth(s)
+        return None if c is None or not w else round(c / w, 3)
+
+    best_name = max(baselines, key=lambda k: (worth(baselines[k]), prec(baselines[k])))
+    best = baselines[best_name]
+    rows = []
+    for metric, a, b, higher_better in (
+            ("known bugs found", worst["known_bugs"]["found"], best["known_bugs"]["found"], True),
+            ("worth-fixing defects (credited, corrected)", worth(worst), worth(best), True),
+            ("precision (headline)", prec(worst), prec(best), True),
+            ("notional cost per worth-fixing defect (USD)", cost_per(worst), cost_per(best), False)):
+        if a is None or b is None:
+            res = "n/a"
+        elif a == b:
+            res = "tie"
+        else:
+            res = "RepoMedic" if (a > b) == higher_better else best_name
+        rows.append({"metric": metric, "repomedic": a, "baseline": b, "winner": res})
+    wins = sum(1 for r in rows if r["winner"] == "RepoMedic")
+    return {"repomedic_run": worst["variant"], "best_baseline": best_name, "rows": rows, "repomedic_wins": wins,
+            "of": sum(1 for r in rows if r["winner"] != "n/a")}
+
+
+def score(ws: Path, append_ledger: bool = True) -> dict:
+    case = load_case(ws)
+    from .key import is_locked
+
+    if not is_locked(ws):
+        raise RuntimeError("the answer key isn't locked; run `rmeval lock-key` first")
+    key = read_json(ws / "key.json")
+    cal = calibration_summary(ws)
+    review = _review(ws)
+    mem = read_json(ws / "memory_probe.json") if (ws / "memory_probe.json").exists() else None
+    memorized = set(mem["memorized_bugs"]) if mem else set()
+
+    rm_runs, baselines = [], {}
+    for name in variant_names(ws):
+        s = summarize(ws, Variant(ws, name), cal, review, memorized)
+        (rm_runs.append(s) if name.startswith("repomedic") else baselines.__setitem__(name, s))
+    if not rm_runs:
+        raise NeedsInput("no RepoMedic run has been assessed")
 
     run_log = read_json(ws / "run_log.json")
-    last = run_log["attempts"][-1] if run_log.get("attempts") else {}
-    results_commit, key_commit = gitops.first_commit_adding(ws, "results/run.json"), gitops.first_commit_adding(ws, "key.json")
+    attempts = [a for a in run_log.get("attempts", []) if a.get("status") == "completed"]
+    result_commits = [gitops.first_commit_adding(ws, f"{results_dir(ws, i).relative_to(ws).as_posix()}/run.json")
+                      for i in range(1, case.runs + 1)]
+    key_commit = gitops.first_commit_adding(ws, "key.json")
     order_ok = None
-    if results_commit and key_commit:
-        order_ok = gitops.is_ancestor(ws, results_commit, key_commit) and results_commit != key_commit
+    if key_commit and all(result_commits):
+        order_ok = all(rc != key_commit and gitops.is_ancestor(ws, rc, key_commit) for rc in result_commits)
+    jv, models = _judge_version(ws)
+    rv = review or {}
+    review_status = {"status": "not done"} if not review else {
+        "status": "complete" if all(i.get("done") for i in rv["items"]) else "partial",
+        "sampled": len(rv["items"]), "done": sum(1 for i in rv["items"] if i.get("done")),
+        "agreement": rv.get("agreement"), "kappa": rv.get("kappa")}
+
+    def agg(key_fn):
+        vals = [key_fn(s) for s in rm_runs if key_fn(s) is not None]
+        return {"mean": round(sum(vals) / len(vals), 3) if vals else None, "worst": min(vals) if vals else None,
+                "runs": vals}
 
     out = {
-        "case": d.case.name, "scored_at": utcnow(),
+        "case": case.name, "scored_at": utcnow(), "eval_version": EVAL_VERSION, "judge_version": jv,
+        "split": case.split, "kind": case.kind,
         "provenance": {
-            "repo": d.case.repo, "release": f"{d.case.before_ref} ({d.case.before_sha[:12]})",
-            "fixes_until": f"{d.case.until_ref} ({d.case.until_sha[:12]})", "latest": d.case.latest_sha[:12],
-            "run_id": run_log.get("final_run_id"), "repomedic": last.get("repomedic"), "model": last.get("model"),
+            "repo": case.repo, "release": f"{case.before_ref} ({case.before_sha[:12]})",
+            "fixes_until": f"{case.until_ref} ({case.until_sha[:12]})" if case.until_sha else case.until_ref,
+            "latest": case.latest_sha[:12],
+            "runs_declared": case.runs, "runs_scored": len(rm_runs),
+            "run_ids": run_log.get("final_run_ids") or {"1": run_log.get("final_run_id")},
+            "repomedic": attempts[-1].get("repomedic") if attempts else None,
+            "model": attempts[-1].get("model") if attempts else None,
             "fake_run": any(a.get("fake") for a in run_log.get("attempts", [])),
-            "results_commit": results_commit, "key_commit": key_commit, "key_written_after_run": order_ok,
-            "key_written_by": d.key.get("generated_by") or "person",
-            "triage_judges": _triage_judges(others),
+            "key_written_after_all_runs": order_ok, "key_written_by": key.get("generated_by") or "person",
+            "key_reviewed_by_person": bool(key.get("reviewed_by_person")),
+            "judge_models": models,
         },
-        **main,
-        "excluded_commits": len(d.key.get("excluded", [])),
-        "judge_calibration": decoy_summary(ws),
-        "spot_check": _spotcheck_summary(ws),
-        "baseline": baseline,
-        "coverage": {"units_inventoried": len(d.snapshot.get("units", [])),
-                     "units_inspected": sum(1 for r in d.inspections.values() if r.get("inspection_status") == "completed")},
+        "excluded_commits": len(key.get("excluded", [])),
+        "calibration": cal, "review": review_status,
+        "memory_probe": {"memorized_bugs": sorted(memorized), "remembers_anything": (mem or {}).get("answer", {}).get("remembers_anything")}
+        if mem else {"status": "not done"},
+        "runs": rm_runs, "baselines": baselines,
+        "aggregate": {"recall": agg(lambda s: s["known_bugs"]["recall"]),
+                      "precision": agg(lambda s: s["precision"]["headline"])},
+        "versus_best_baseline": _compare(rm_runs, baselines),
     }
     write_json(ws / "score.json", out)
     from .report import render
 
-    (ws / "score.md").write_text(render(out, others, d.by_id), encoding="utf-8")
-    paths = ["matches.json", "triage.json", "score.json", "score.md"] + [
-        p for p in ("spotcheck.json", "judgments", "replays.json", "replays", "decoys.json", "baseline") if (ws / p).exists()]
-    gitops.ws_commit(ws, "[rmeval] scored", paths)
+    (ws / "score.md").write_text(render(out), encoding="utf-8")
+    paths = ["score.json", "score.md"] + [p for p in ("calibration.json", "review.json", "memory_probe.json", "judgments")
+                                          if (ws / p).exists()]
+    for name in variant_names(ws):
+        d = Variant(ws, name).path
+        if d.exists():
+            paths.append(d.relative_to(ws).as_posix())
+    gitops.ws_commit(ws, "[rmeval] scored (eval v2)", paths)
+    if append_ledger and not out["provenance"]["fake_run"]:
+        from .ledger import append
+
+        append(ws, out)
     return out
-
-
-def _triage_judges(items: list[dict]) -> str:
-    who = sorted({i.get("decided_by") for i in items if i.get("decided_by")})
-    return ", ".join(who) or "n/a"
-
-
-def decoy_summary(ws: Path) -> dict:
-    p = ws / "decoys.json"
-    if not p.exists():
-        return {"status": "not done"}
-    items = [i for i in read_json(p)["items"] if i.get("verdict")]
-    if not items:
-        return {"status": "not judged"}
-    accepted = sum(1 for i in items if i["verdict"] in REAL)
-    rejected = sum(1 for i in items if i["verdict"] in FALSE)
-    return {"status": "done", "decoys": len(items), "accepted_as_real": accepted, "rejected": rejected,
-            "unsure": len(items) - accepted - rejected, "acceptance_rate": round(accepted / len(items), 3)}
-
-
-def _spotcheck_summary(ws: Path) -> dict:
-    p = ws / "spotcheck.json"
-    if not p.exists():
-        return {"status": "not done"}
-    items = read_json(p)["items"]
-    done = [i for i in items if i.get("person_agrees") in (True, False)]
-    agree = sum(1 for i in done if i["person_agrees"])
-    return {"status": "complete" if len(done) == len(items) else "partial", "sampled": len(items), "checked": len(done),
-            "agreed": agree, "agreement": round(agree / len(done), 3) if done else None}

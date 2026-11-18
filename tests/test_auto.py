@@ -1,5 +1,6 @@
-"""Unattended pipeline: judges (two votes), decoys, baseline, replay evidence, spot-check, usage-limit waits.
-No real AI calls and no Docker: judges, the baseline model and replay are scripted."""
+"""End to end under eval v2: the REAL RepoMedic CLI (fake provider), scripted judges, scripted replay (no AI, no
+Docker). Checks the adversarial defaults: unanimity, credit only with evidence, false-Proven penalty, leniency
+correction, key review gate, several runs, baselines, synthetic bugs, blind review."""
 
 from __future__ import annotations
 
@@ -11,28 +12,27 @@ import pytest
 from rmeval import gitops
 from rmeval.auto import Waiter, auto
 from rmeval.blackbox import BlackBoxError, RepoMedic
-from rmeval.judges import combine_votes
 from rmeval.llm import LimitReached
+from rmeval.review import review, review_key
 from rmeval.score import score
-from rmeval.workspace import create, read_json, step_status
+from rmeval.workspace import create, load_case, read_json, results_dir, save_case, step_status
 
-from test_rmeval import make_upstream
-
-
-def tv(verdict: str, still: str = "yes") -> dict:
-    return {"case_against": "x", "verdict": verdict, "still_in_latest": still, "reasoning": verdict}
+from test_rmeval import _g, make_upstream
 
 
 class FakeJudge:
-    """Answers by schema. Records every prompt; optionally raises the usage limit once."""
+    """Answers by schema; records prompts. `claim`/`defect` set what it says about findings and calibration items."""
 
-    def __init__(self, name="fake-a", triage="not_a_bug", decoy_verdict="not_a_bug", limit_once=False, same_bug=True):
-        self.name, self.triage, self.decoy_verdict, self.limit_once, self.same_bug = name, triage, decoy_verdict, limit_once, same_bug
+    def __init__(self, name="fake-a", claim="yes", defect="real_significant", same=True, key_bug=True, fix=True,
+                 limit_once=False):
+        self.name, self.claim, self.defect, self.same, self.key_bug, self.fix = name, claim, defect, same, key_bug, fix
+        self.limit_once = limit_once
         self.calls: list[str] = []
         self.prompts: list[str] = []
+        self.cost_usd = 0.0
 
     def describe(self):
-        return {"kind": "fake", "model": self.name}
+        return {"kind": "fake", "model": self.name, "resolved": [self.name + "-1"]}
 
     def __call__(self, system, user, schema):
         props = schema["properties"]
@@ -40,55 +40,71 @@ class FakeJudge:
         if self.limit_once:
             self.limit_once = False
             raise LimitReached("You've hit your limit")
-        if "is_known_bug" in props:
+        self.cost_usd += 0.01
+        if "is_bug_fix" in props and "bugs" in props:
             self.calls.append("key")
-            assert "FAKE finding" not in user  # the key judge never sees RepoMedic's findings
-            if "Fix boundary" in user:
-                unit = next(line[2:] for line in user.splitlines() if line.startswith("- src/"))
-                return {"is_known_bug": True, "exclusion_reason": "", "units": [unit],
-                        "wrong_behavior": "is_passing(50) returns False although 50 should pass", "reasoning": "fix"}
-            return {"is_known_bug": False, "exclusion_reason": "docs", "units": [], "wrong_behavior": "", "reasoning": "docs"}
-        if "same_bug" in props:
+            assert "FAKE finding" not in user and "is_passing(50)" not in user  # the key judges never see results
+            if "Fix boundary" in user and self.key_bug:
+                return {"is_bug_fix": True, "exclusion_reason": "", "reasoning": "fix",
+                        "bugs": [{"units": ["src/grades.py::is_passing"], "wrong_behavior": "is_passing(50) returns False although 50 should pass"}]}
+            return {"is_bug_fix": False, "exclusion_reason": "docs", "bugs": [], "reasoning": "no"}
+        if "is_bug_fix" in props:
+            self.calls.append("fix")
+            return {"is_bug_fix": self.fix, "reasoning": "fix judge"}
+        if "same_root_cause" in props:
             self.calls.append("match")
-            assert "Proven" not in user and "reproduced" not in user  # the match judge never sees labels
-            return {"same_bug": self.same_bug, "reasoning": "judged"}
-        if "verdict" in props:
-            assert "still_buggy" not in user and "still shows" not in user  # never nudged by an unchanged replay
-            decoy = "DECOY" in user
-            self.calls.append("decoy" if decoy else "triage")
-            return tv(self.decoy_verdict if decoy else self.triage)
-        if "impact" in props and "description" in props:  # decoy writer
-            self.calls.append("decoy-writer")
-            return {"description": "DECOY claim: is_passing(50) returns True but should return False", "impact": "none"}
-        if "bugs" in props:  # baseline model
+            assert "Proven" not in user and "reproduced" not in user
+            return {"same_root_cause": self.same, "same_trigger": self.same, "reasoning": "m"}
+        if "trace" in props:
+            self.calls.append("claim")
+            assert "Proven" not in user and "FAKE" not in user  # structured claims only, no labels or free text
+            return {"trace": "t", "answer": self.claim, "reasoning": "c"}
+        if "case_against" in props:
+            self.calls.append("defect")
+            return {"case_against": "x", "verdict": self.defect, "reasoning": "d"}
+        if "groups" in props:
+            self.calls.append("dedup")
+            refs = [ln.split()[0] for ln in user.splitlines() if ln.startswith("F") and " at line " in ln]
+            return {"groups": [refs], "reasoning": "all one root cause"}
+        if "remembers_anything" in props:
+            self.calls.append("memory")
+            return {"remembers_anything": True, "bugs": [{"function": "is_passing", "wrong_behavior": "50 fails"}]}
+        if "describes" in props:
+            self.calls.append("recall")
+            return {"describes": True, "reasoning": "r"}
+        if "bugs" in props:
             self.calls.append("baseline")
-            if "grades.py" in user:
+            if "grades.py" in user and "is_passing" in user:
                 return {"bugs": [
                     {"line_number": 3, "description": "50 does not pass", "trigger": "is_passing(50)",
                      "expected_behavior": "True", "actual_behavior": "False", "impact": "students fail"},
-                    {"line_number": 8, "description": "divides by zero on empty list", "trigger": "average([])",
-                     "expected_behavior": "0", "actual_behavior": "ZeroDivisionError", "impact": "crash"},
-                    {"line_number": 999, "description": "hallucinated line", "trigger": "", "expected_behavior": "",
-                     "actual_behavior": "", "impact": ""}]}
+                    {"line_number": 999, "description": "hallucinated", "trigger": "x" * 10, "expected_behavior": "a",
+                     "actual_behavior": "b", "impact": ""}]}
+            if "average" in user and "is_passing" not in user:
+                return {"bugs": [{"line_number": 8, "description": "divides by zero", "trigger": "average([])",
+                                  "expected_behavior": "0", "actual_behavior": "ZeroDivisionError", "impact": "crash"}]}
             return {"bugs": []}
         raise AssertionError(schema)
 
 
 class ReplayStub:
-    """Real RepoMedic for run/index; replay answers are scripted (no Docker needed)."""
+    """Real RepoMedic for run/index; replay outcomes are scripted by label (no Docker)."""
 
-    def __init__(self, rm: RepoMedic, fix_outcome: str = "fixed", latest_outcome: str = "still_buggy"):
-        self.rm, self.fix_outcome, self.latest_outcome = rm, fix_outcome, latest_outcome
-        self.replays: list[str] = []
+    def __init__(self, rm: RepoMedic, outcomes: dict | None = None):
+        self.rm = rm
+        self.outcomes = {"parent of fix": "still_buggy", "fix (": "fixed", "audit repeat": "still_buggy",
+                         "audit: function body removed": "unsound", "scanned release": "still_buggy",
+                         "latest": "still_buggy", "bisect": "fixed", **(outcomes or {})}
+        self.labels: list[str] = []
 
     def __getattr__(self, name):
         return getattr(self.rm, name)
 
     def replay(self, run_dir, finding_id, against, out, label):
-        assert (Path(against) / "src" / "grades.py").is_file() and not (Path(against) / ".git").exists()
-        self.replays.append(label)
-        outcome = self.fix_outcome if label.startswith("fix") else self.latest_outcome
-        return {"finding_id": finding_id, "outcome": outcome, "detail": "stub", "bug_observed": "returned True"}
+        assert not (Path(against) / ".git").exists()
+        self.labels.append(label)
+        o = next(v for k, v in self.outcomes.items() if label.startswith(k))
+        return {"finding_id": finding_id, "outcome": o, "detail": "stub", "bug_observed": "False"}
 
 
 def _rm():
@@ -98,34 +114,255 @@ def _rm():
         pytest.skip(str(e))
 
 
-def _mark(ws: Path, status: str | None = None) -> None:
-    """The fake provider doesn't verify: mark its findings executed (and optionally Proven) so replay/decoys apply."""
-    findings = read_json(ws / "results" / "findings.json")
+SPEC = {"testable": True, "setup": "", "control": {"call": "is_passing(70)", "observe": "result",
+                                                    "expected": {"kind": "value", "value": "True"}},
+        "bug": {"call": "is_passing(50)", "observe": "result", "expected": {"kind": "value", "value": "True"},
+                "predicted_actual": {"kind": "value", "value": "False"}}}
+
+
+def concretize(ws: Path, run: int = 1, status: str = "reproduced") -> None:
+    """The fake provider's finding is vague (trigger 'n/a'). Make it a concrete, executed, Proven claim."""
+    res = results_dir(ws, run)
+    findings = read_json(res / "findings.json")
     for f in findings:
-        v = ws / "results" / "verifications" / f["finding_id"] / "verdict.json"
-        v.parent.mkdir(parents=True, exist_ok=True)
-        v.write_text(json.dumps({"executed": True, "verdict": "reproduced"}), encoding="utf-8")
-        if status:
-            f.update(status=status, expected_behavior="True", predicted_actual_behavior="False")
-    (ws / "results" / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
-    gitops.ws_commit(ws, "test: mark executed", ["results"])
+        f.update(trigger="is_passing(50)", expected_behavior="True", predicted_actual_behavior="False",
+                 impact="a score of exactly 50 fails", status=status)
+        vd = res / "verifications" / f["finding_id"]
+        vd.mkdir(parents=True, exist_ok=True)
+        (vd / "probe_spec.json").write_text(json.dumps(SPEC), encoding="utf-8")
+        (vd / "verdict.json").write_text(json.dumps({"executed": True, "verdict": status, "observations": {"probes": [
+            {"name": "control", "outcome": "value", "repr": "True"}, {"name": "bug", "outcome": "value", "repr": "False"}]}}),
+            encoding="utf-8")
+    (res / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
+    gitops.ws_commit(ws, "test: concrete finding", [res.relative_to(ws).as_posix()])
 
 
-def _case(tmp_path, rm) -> Path:
+def case(tmp_path, rm, runs=1) -> Path:
     ws = tmp_path / "ws"
-    create(ws, str(make_upstream(tmp_path)), "v1.0.0", "v1.0.1", "demo", rm.index)
+    create(ws, str(make_upstream(tmp_path)), "v1.0.0", "v1.0.1", "demo", rm.index, runs=runs)
     return ws
 
 
-# ------------------------------------------------------------------ pure logic
+def run_all(ws, rm, runs=1, status="reproduced"):
+    from rmeval.runner import run_case
 
-def test_combine_votes_requires_agreement_and_takes_the_milder_severity():
-    assert combine_votes([tv("real_significant"), tv("real_significant")]) == ("real_significant", "yes", False)
-    assert combine_votes([tv("real_significant"), tv("real_minor")]) == ("real_minor", "yes", False)
-    assert combine_votes([tv("design_choice"), tv("not_a_bug")]) == ("not_a_bug", "yes", False)
-    assert combine_votes([tv("real_minor"), tv("not_a_bug")]) == ("unsure", "yes", True)
-    assert combine_votes([tv("real_minor", "yes"), tv("real_minor", "no")]) == ("real_minor", "unknown", False)
-    assert combine_votes([tv("design_choice")]) == ("design_choice", "yes", False)
+    for i in range(1, runs + 1):
+        run_case(ws, rm, fake=True)
+        concretize(ws, i, status)
+
+
+# ------------------------------------------------------------------ the main path
+
+def test_auto_stops_for_key_review_then_scores_with_mechanical_evidence(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm)
+    a, b = FakeJudge("fake-a", limit_once=True), FakeJudge("fake-b")
+    stub = ReplayStub(rm)
+    slept = []
+    out = auto(ws, stub, [a, b], fake_run=True, sleep=slept.append, poll_minutes=1, log=lambda *_: None)
+    assert out == {"status": "needs_key_review"} and slept == [60]
+    assert not (ws / "key.json").exists() or not read_json(ws / "key.json").get("locked_at")
+
+    answers = iter(["y", "n"])  # the person agrees the fix commit is a bug fix; the docs commit isn't
+    review_key(ws, ask=lambda _: next(answers), say=lambda *_: None)
+    assert read_json(ws / "key.json")["reviewed_by_person"] is True
+
+    s = auto(ws, stub, [a, b], fake_run=True, sleep=slept.append, log=lambda *_: None)
+    run1 = s["runs"][0]
+    kb = run1["known_bugs"]
+    assert kb["found"] == 1 and kb["found_by_replay"] == 1  # differential: buggy on the parent, fixed on the fix
+    assert any(lab.startswith("parent of fix") for lab in stub.labels) and any(lab.startswith("fix (") for lab in stub.labels)
+    assert "match" not in a.calls  # replay decided the match mechanically
+    fid = run1["known_bugs"]["bugs"][0]["finding_ids"][0]
+    assert read_json(ws / "decisions.json")["findings"][fid]["claim_by"] == "replay:differential"
+    assert run1["proof_audit"]["passed"] == 1 and run1["proof_audit"]["function_removal_checked"] == 1
+    assert run1["precision"]["credited_by"] == {"mechanical": 1} and run1["precision"]["evidence_only"] == 1.0
+    # calibration: a false claim, an intended-behavior claim and the known bug, all judged like findings
+    cal = s["calibration"]
+    assert cal["status"] == "done" and {k: cal[k]["n"] for k in ("false_claim", "intended", "known_bug")} == \
+        {"false_claim": 1, "intended": 1, "known_bug": 1}
+    assert cal["false_accept"]["credited"] == 2  # these fake judges say yes to everything: measured, not hidden
+    assert s["provenance"]["key_written_after_all_runs"] is True and s["provenance"]["key_reviewed_by_person"]
+    md = (ws / "score.md").read_text(encoding="utf-8")
+    assert "PLUMBING TEST ONLY" in md and "### Failures" in md
+    assert s["review"]["sampled"] == 0  # nothing rested on judges, so there is nothing for the person to review
+    assert all(ok for name, ok, _ in step_status(ws) if not name.startswith("person"))
+
+    again = FakeJudge()
+    auto(ws, stub, [again], fake_run=True, log=lambda *_: None)
+    assert again.calls == []  # everything is resumable and already done
+
+
+def test_lenient_judges_are_charged_against_judge_credit(tmp_path):
+    """No replay: everything rests on judges, who accept planted non-defects. The corrected precision must drop."""
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm, status="inconclusive")  # not Proven: the claim goes to the claim judges
+    stub = ReplayStub(rm, {"fix (": "still_buggy"})  # the fix didn't change it: mechanically NOT the known bug
+    a, b = FakeJudge("a"), FakeJudge("b")
+    s = auto(ws, stub, [a, b], fake_run=True, allow_unreviewed_key=True, probe_call=FakeJudge("probe"),
+             log=lambda *_: None)
+    r = s["runs"][0]
+    assert r["known_bugs"]["found"] == 0
+    assert s["memory_probe"]["memorized_bugs"] == ["B1"] and r["known_bugs"]["memorized"] == 1
+    assert "the maintainers' fix did not change" in json.dumps(read_json(ws / "decisions.json")["matches"])
+    assert r["precision"]["credited_by"] == {"judges": 1}
+    assert r["precision"]["raw"] == 1.0 and r["precision"]["corrected"] is None  # no audited proofs -> no calibration
+    assert r["precision"]["headline"] == 0.0 and "mechanical" in r["precision"]["headline_basis"]
+    md = (ws / "score.md").read_text(encoding="utf-8")
+    assert "Key not reviewed" in md and "Unreviewed" in md and "Possible contamination" in md
+
+
+def test_one_dissenting_judge_denies_credit_and_false_proven_counts_twice(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm)
+    stub = ReplayStub(rm, {"audit: function body removed": "still_buggy", "fix (": "still_buggy"})  # not testing the function
+    a, b = FakeJudge("a", claim="yes"), FakeJudge("b", claim="no")
+    s = auto(ws, stub, [a, b], fake_run=True, allow_unreviewed_key=True, log=lambda *_: None)
+    r = s["runs"][0]
+    assert r["proof_audit"]["failed"] == 1 and r["precision"]["false_proven"] == 1
+    assert r["precision"]["denominator"] == 2 and r["precision"]["credited"] == 0
+    assert r["failures"]["false_proven"][0]["audit"].startswith("not testing the function")
+    assert r["failures"]["false_alarms"][0]["why"].startswith("claim false")
+
+
+def test_several_runs_all_before_the_key_and_baselines(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm, runs=2)
+    from rmeval.draft import draft_key
+    from rmeval.runner import run_case
+
+    run_case(ws, rm, fake=True)
+    concretize(ws, 1)
+    with pytest.raises(RuntimeError, match="not all RepoMedic runs"):
+        draft_key(ws)
+    run_case(ws, rm, fake=True)
+    concretize(ws, 2)
+    base = FakeJudge("baseline-model")
+
+    def agent_runner(repo, system, user, schema):
+        inside = str(repo / "src" / "grades.py")
+        return "\n".join(json.dumps(e) for e in [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"file_path": inside}}]}},
+            {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.5, "num_turns": 3,
+             "modelUsage": {"claude-x": {}}, "structured_output": {"bugs": [
+                 {"file_path": "src/grades.py", "line_number": 3, "description": "boundary", "trigger": "is_passing(50)",
+                  "expected_behavior": "True", "actual_behavior": "False", "impact": "fails"}]}}])
+
+    s = auto(ws, ReplayStub(rm), [FakeJudge("a"), FakeJudge("b")], fake_run=True, baseline_call=base,
+             baselines=("baseline", "baseline-matched", "baseline-agent"), agent_runner=agent_runner,
+             allow_unreviewed_key=True, log=lambda *_: None)
+    assert [r["variant"] for r in s["runs"]] == ["repomedic#1", "repomedic#2"]
+    assert s["aggregate"]["recall"]["runs"] == [1.0, 1.0]
+    assert set(s["baselines"]) == {"baseline", "baseline-matched", "baseline-agent"}
+    assert all("history" not in p and "FAKE" not in p for p in base.prompts)
+    bm = read_json(ws / "baseline" / "meta.json")
+    assert bm["dropped_bad_line_numbers"] == 1 and bm["cost_usd"] > 0
+    assert s["baselines"]["baseline-agent"]["known_bugs"]["found"] == 1  # judged by the same strict match judges
+    assert read_json(ws / "baseline-agent" / "meta.json")["read_outside_copy"] == []
+    vs = s["versus_best_baseline"]
+    assert vs and vs["of"] >= 3 and {r["metric"] for r in vs["rows"]} >= {"known bugs found", "precision (headline)"}
+
+
+def test_agent_baseline_is_void_if_it_reads_outside_its_copy(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm)
+    from rmeval.baseline import run_agent_baseline
+
+    def nosy(repo, system, user, schema):
+        return json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "input": {"file_path": str(ws / "history" / "src" / "grades.py")}}]}})
+
+    with pytest.raises(RuntimeError, match="outside its copy"):
+        run_agent_baseline(ws, runner=nosy)
+    assert not (ws / "baseline-agent" / "findings.json").exists()
+
+
+def test_bisected_later_fix_needs_the_fix_judges(tmp_path):
+    rm = _rm()
+    up = make_upstream(tmp_path)
+    ws = tmp_path / "ws"
+    create(ws, str(up), "v1.0.0", "v1.0.1", "demo", rm.index)
+    run_all(ws, rm)
+    # the finding sits in average(); nothing in the key, but the latest code changes its behavior
+    res = ws / "results"
+    f = read_json(res / "findings.json")
+    f[0].update(line_number=8, unit_id="src/grades.py::average", trigger="average([])", expected_behavior="0",
+                predicted_actual_behavior="ZeroDivisionError")
+    (res / "findings.json").write_text(json.dumps(f), encoding="utf-8")
+    gitops.ws_commit(ws, "test", ["results"])
+    stub = ReplayStub(rm, {"latest": "fixed"})
+    s = auto(ws, stub, [FakeJudge("a", fix=False), FakeJudge("b")], fake_run=True, allow_unreviewed_key=True,
+             log=lambda *_: None)
+    d = read_json(ws / "decisions.json")["findings"][f[0]["finding_id"]]
+    assert d["fixed_later"]["is_bug_fix"] is False  # one judge said it wasn't a bug fix: no mechanical credit
+    assert d["claim_by"] == "sandbox (audited)" and s["runs"][0]["precision"]["credited_by"] == {"sandbox+judges": 1}
+
+
+def test_blind_review_overrides_and_kappa(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm, status="inconclusive")
+    s = auto(ws, ReplayStub(rm, {"fix (": "still_buggy"}), [FakeJudge("a"), FakeJudge("b")], fake_run=True,
+             allow_unreviewed_key=True, log=lambda *_: None)
+    assert s["runs"][0]["precision"]["credited"] == 1
+    answers = iter(["n"] * 20)  # the person: the claim is false
+    review(ws, ask=lambda _: next(answers), say=lambda *_: None)
+    s2 = score(ws, append_ledger=False)
+    assert s2["runs"][0]["precision"]["credited"] == 0 and s2["review"]["status"] == "complete"
+    assert s2["review"]["agreement"] == 0.0
+
+
+def test_synthetic_case(tmp_path):
+    rm = _rm()
+    up = tmp_path / "up"
+    (up / "pkg").mkdir(parents=True)
+    _g(up, "init", "-q", "-b", "main")
+    (up / "pkg" / "m.py").write_text(
+        "def clamp(x, lo, hi):\n    \"\"\"Clamp.\"\"\"\n    if x < lo:\n        return lo\n    return min(x, hi)\n", encoding="utf-8")
+    _g(up, "add", "-A"); _g(up, "commit", "-qm", "init"); _g(up, "tag", "v1")
+    from rmeval.synthetic import create_synthetic
+
+    ws = tmp_path / "syn"
+    c, info = create_synthetic(ws, str(up), "v1", 3, 7, "syn", rm.index)
+    assert info["mutants"] == 1 and c.kind == "synthetic"
+    muts = read_json(ws / "synthetic" / "mutations.json")["mutants"]
+    assert (ws / "target" / "pkg" / "m.py").read_text(encoding="utf-8").splitlines()[muts[0]["line"] - 1] == muts[0]["new_line"]
+    from rmeval.runner import run_case
+
+    run_case(ws, rm, fake=True)
+    res = ws / "results"
+    f = read_json(res / "findings.json")
+    unit = next(u for u in read_json(res / "snapshot.json")["units"] if u["source_path"] == "pkg/m.py")
+    if not f:  # the fake provider flags nothing here: plant one finding at the mutant
+        f = [{"finding_id": "f-planted", "unit_id": unit["unit_id"], "description": "planted", "status": "suspected"}]
+    f = f[:1]
+    f[0].update(file_path="pkg/m.py", line_number=muts[0]["line"], unit_id=unit["unit_id"])
+    (res / "findings.json").write_text(json.dumps(f), encoding="utf-8")
+    gitops.ws_commit(ws, "t", ["results"])
+    concretize(ws)
+    s = auto(ws, ReplayStub(rm), [FakeJudge("a"), FakeJudge("b")], fake_run=True, log=lambda *_: None)
+    assert s["kind"] == "synthetic" and s["runs"][0]["known_bugs"]["found"] == 1
+    assert (ws / "trees" / "revert-B1" / "pkg" / "m.py").read_text(encoding="utf-8").splitlines()[muts[0]["line"] - 1] == muts[0]["old_line"]
+
+
+def test_upgrade_archives_v1_and_rebuilds_under_v2(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm)
+    c = load_case(ws)
+    c.eval_version = "1"
+    save_case(ws, c)
+    (ws / "key.json").write_text(json.dumps({"bugs": [], "excluded": []}), encoding="utf-8")
+    gitops.ws_commit(ws, "v1 key", ["case.json", "key.json"])
+    from rmeval.rejudge import upgrade_to_v2
+
+    dest = upgrade_to_v2(ws)
+    assert (dest / "key.json").exists() and not (ws / "key.json").exists()
+    assert load_case(ws).eval_version == "2.0" and "Eval version: **2.0**" in (ws / "rules.md").read_text(encoding="utf-8")
 
 
 def test_limit_wait_gives_up_after_budget():
@@ -134,93 +371,3 @@ def test_limit_wait_gives_up_after_budget():
     w.wait("x")
     with pytest.raises(TimeoutError, match="still blocked"):
         w.wait("x")
-
-
-# ------------------------------------------------------------------ end to end
-
-def test_auto_with_replay_two_judges_decoys_and_limit_wait(tmp_path):
-    rm = _rm()
-    ws = _case(tmp_path, rm)
-    from rmeval.runner import run_case
-
-    run_case(ws, rm, fake=True)
-    _mark(ws, status="reproduced")
-
-    a, b, slept = FakeJudge("fake-a", limit_once=True), FakeJudge("fake-b", decoy_verdict="real_minor"), []
-    s = auto(ws, ReplayStub(rm), [a, b], sleep=slept.append, poll_minutes=1, log=lambda *_: None)
-
-    assert slept == [60]  # waited once for the usage limit, then carried on
-    key = read_json(ws / "key.json")
-    assert [x["units"] for x in key["bugs"]] == [["src/grades.py::is_passing"]]
-    assert a.calls.count("key") == 1 and key["excluded"][0]["decided_by"] == "rule"
-    assert "match" not in a.calls  # replay on the fix decided the match mechanically
-    assert s["known_bugs"]["found"] == 1 and s["known_bugs"]["confirmed_by_replay"] == 1
-    # decoys: built from the Proven finding, judged by both judges; b accepted it, so the votes disagree -> unsure
-    decoys = read_json(ws / "decoys.json")["items"]
-    assert len(decoys) == 1 and decoys[0]["verdict"] == "unsure" and decoys[0]["judges_disagreed"]
-    assert s["judge_calibration"]["decoys"] == 1 and s["judge_calibration"]["accepted_as_real"] == 0
-    assert s["provenance"]["key_written_after_run"] is True
-    assert "confirmed by replay" in (ws / "score.md").read_text(encoding="utf-8")
-
-    again = FakeJudge()
-    auto(ws, ReplayStub(rm), [again], sleep=slept.append, log=lambda *_: None)
-    assert again.calls == []  # every step is skipped when done
-
-
-def test_auto_with_baseline_and_strict_triage(tmp_path):
-    rm = _rm()
-    ws = _case(tmp_path, rm)
-    a, b = FakeJudge("fake-a", triage="real_minor"), FakeJudge("fake-b", triage="real_significant")
-    base = FakeJudge("baseline-model")
-    s = auto(ws, rm, [a, b], fake_run=True, use_replay=False, baseline_call=base, decoys=0,
-             sleep=lambda _: None, log=lambda *_: None)
-
-    # baseline ran before the key existed, saw only target files, and its bad line number was dropped
-    meta = read_json(ws / "baseline" / "meta.json")
-    assert meta["after_key_locked"] is False and meta["dropped_bad_line_numbers"] == 1 and meta["findings"] == 2
-    assert all("history" not in p and "FAKE finding" not in p for p in base.prompts)
-    bl = s["baseline"]
-    assert bl["status"] == "scored" and bl["known_bugs"]["found"] == 1  # its is_passing claim matched B1
-    # the baseline's average([]) claim was triaged by both judges: minor + significant -> minor
-    bt = read_json(ws / "baseline" / "triage.json")["items"]
-    assert [i["verdict"] for i in bt] == ["real_minor"] and bt[0]["decided_by"] == "judges:fake-a+fake-b"
-    assert bl["precision_all_findings"]["precision_any_defect"] == 1.0
-    assert bl["precision_all_findings"]["precision_worth_fixing"] == 0.5  # 1 known bug of 2 judged findings
-    md = (ws / "score.md").read_text(encoding="utf-8")
-    assert "Compared with a plain prompt" in md and "Plain prompt" in md
-
-
-def test_rejudge_archives_and_rejudges(tmp_path):
-    rm = _rm()
-    ws = _case(tmp_path, rm)
-    lenient = FakeJudge("lenient", triage="real_significant", same_bug=False)
-    auto(ws, rm, [lenient], fake_run=True, use_replay=False, decoys=0, sleep=lambda _: None, log=lambda *_: None)
-    first = read_json(ws / "score.json")
-    assert first["other_findings"]["verdicts"] == {"real_significant": 1}
-
-    from rmeval.rejudge import archive_triage
-
-    dest = archive_triage(ws, "stricter judge")
-    assert (dest / "triage.json").exists() and not (ws / "triage.json").exists()
-    assert gitops.is_committed_and_clean(ws, f"judgments/archive/{dest.name}/triage.json")
-
-    strict = FakeJudge("strict", triage="design_choice")
-    auto(ws, rm, [strict], fake_run=True, use_replay=False, decoys=0, sleep=lambda _: None, log=lambda *_: None)
-    second = read_json(ws / "score.json")
-    assert second["other_findings"]["verdicts"] == {"design_choice": 1}
-    assert second["precision_all_findings"]["precision_any_defect"] == 0.0
-    assert "key" not in strict.calls and "match" not in strict.calls  # key and matches untouched
-    assert all(ok for name, ok, _ in step_status(ws) if name.startswith(("init", "run", "key", "matches", "scored")))
-
-
-def test_spotcheck_feeds_score(tmp_path):
-    rm = _rm()
-    ws = _case(tmp_path, rm)
-    auto(ws, rm, [FakeJudge()], fake_run=True, use_replay=False, decoys=0, sleep=lambda _: None, log=lambda *_: None)
-    spot = read_json(ws / "spotcheck.json")
-    assert spot["items"]
-    for i in spot["items"]:
-        i["person_agrees"] = True
-    (ws / "spotcheck.json").write_text(json.dumps(spot), encoding="utf-8")
-    s2 = score(ws)
-    assert s2["spot_check"]["status"] == "complete" and s2["spot_check"]["agreement"] == 1.0
