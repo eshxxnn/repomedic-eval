@@ -52,7 +52,8 @@ def upgrade_to_v2(ws: Path, reason: str = "upgrade to eval v2") -> Path:
     case = load_case(ws)
     if case.eval_version == EVAL_VERSION:
         raise RuntimeError(f"this case is already on eval {EVAL_VERSION}")
-    old_judgments = [f"judgments/{d.name}" for d in (ws / "judgments").iterdir() if d.name != "archive"]         if (ws / "judgments").is_dir() else []
+    jdir = ws / "judgments"
+    old_judgments = [f"judgments/{d.name}" for d in jdir.iterdir() if d.name != "archive"] if jdir.is_dir() else []
     dest = _archive(ws, V1_FILES + ["rules.md"] + old_judgments, reason)
     case.notes.append(f"{utcnow()}: upgraded from eval {case.eval_version} to {EVAL_VERSION}; v1 key and decisions "
                       f"archived in {dest.relative_to(ws).as_posix()}; key rebuilt blind after the run.")
