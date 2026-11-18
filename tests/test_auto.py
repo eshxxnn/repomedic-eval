@@ -249,7 +249,7 @@ def test_several_runs_all_before_the_key_and_baselines(tmp_path):
     def agent_runner(repo, system, user, schema):
         inside = str(repo / "src" / "grades.py")
         return "\n".join(json.dumps(e) for e in [
-            {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"file_path": inside}}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": inside}}]}},
             {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.5, "num_turns": 3,
              "modelUsage": {"claude-x": {}}, "structured_output": {"bugs": [
                  {"file_path": "src/grades.py", "line_number": 3, "description": "boundary", "trigger": "is_passing(50)",
@@ -395,3 +395,21 @@ def test_votes_stop_at_the_first_denial_and_baselines_are_sampled(tmp_path, monk
     assert bl["sampled"]["judged"] == 1 and bl["sampled"]["of"] == 2
     rv = read_json(ws / "review.json")
     assert all(i["stratum"] in ("judges gave credit", "judges disagreed", "judges rejected") for i in rv["items"])
+
+
+def test_agent_baseline_is_void_if_it_skips_most_files(tmp_path):
+    rm = _rm()
+    ws = case(tmp_path, rm)
+    run_all(ws, rm)
+    from rmeval.baseline import run_agent_baseline
+
+    def lazy(repo, system, user, schema):
+        assert "src/grades.py" in user  # it is told exactly which files to read
+        return "\n".join(json.dumps(e) for e in [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Glob", "input": {"path": str(repo)}}]}},
+            {"type": "result", "subtype": "success", "is_error": False, "structured_output": {"bugs": []}}])
+
+    with pytest.raises(RuntimeError, match="incomplete review"):
+        run_agent_baseline(ws, runner=lazy)
+    assert read_json(ws / "baseline-agent" / "meta.json")["coverage"] == 0.0
+    assert not (ws / "baseline-agent" / "findings.json").exists()
