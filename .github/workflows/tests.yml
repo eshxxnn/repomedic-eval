@@ -1,0 +1,44 @@
+# Runs rmeval's tests on every push and pull request.
+# Free on public repos. No secrets are used and no AI calls are made (tests use stubs).
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Actions are pinned to full commit SHAs (a moved tag can't change what runs here).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rmeval drives RepoMedic as a black box; some tests run it, so check out the public repo beside us.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eshxxnn/repomedic
+          path: _repomedic
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.8"
+
+      - name: Install (exactly what uv.lock pins)
+        run: uv sync --locked
+
+      - name: Tests
+        env:
+          RMEVAL_REPOMEDIC: ${{ github.workspace }}/_repomedic
+        run: uv run --locked pytest -q

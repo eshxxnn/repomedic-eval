@@ -242,7 +242,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "tree-sitter-language-pack", specifier = ">=0.9" },
+    { name = "tree-sitter-language-pack", specifier = ">=0.9,<2" },
     { name = "typer", specifier = ">=0.12" },
 ]
 
