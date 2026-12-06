@@ -50,6 +50,42 @@ class Case:
     kind: str = "history"  # history: known bugs = later fixes; synthetic: injected mutations
 
 
+PREREGISTERED = "key.preregistered.json"
+
+
+def key_fingerprint(key: dict) -> str:
+    """Identity of an answer key: its bugs (ids, functions, behavior) and exclusions, not its review/lock stamps."""
+    import hashlib
+
+    core = {"bugs": [{k: b.get(k) for k in ("id", "units", "fix_commits", "wrong_behavior", "synthetic")}
+                     for b in key.get("bugs", [])],
+            "excluded": sorted(str(e.get("commit") if isinstance(e, dict) else e) for e in key.get("excluded", []))}
+    return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def preregister_key(ws: Path, case: "Case", source: Path) -> None:
+    """Reuse another case's LOCKED key for the same release (to compare RepoMedic versions on identical known bugs).
+
+    The key was locked before this case existed, so it cannot reflect this case's runs: the purpose of the
+    order-of-events rule holds. It is kept as key.preregistered.json until the runs are saved (runs are refused
+    once key.json exists), then `auto` promotes it to key.json and locks it."""
+    src_case = load_case(source)
+    if (src_case.repo, src_case.before_sha, src_case.until_sha) != (case.repo, case.before_sha, case.until_sha):
+        raise ValueError("--key-from must be a case on the same repository, release and fix range")
+    src_key_path = source / "key.json"
+    if not src_key_path.is_file() or not read_json(src_key_path).get("locked_at"):
+        raise ValueError(f"{source} has no locked key to reuse")
+    if read_json(source / "units.json") != read_json(ws / "units.json"):
+        raise ValueError("the two cases inventory the release differently (different rmeval version?); "
+                         "the key's function ids would not line up")
+    key = read_json(src_key_path)
+    key["preregistered"] = {"from_case": src_case.name, "from_path": str(source), "locked_at": key.get("locked_at"),
+                            "fingerprint": key_fingerprint(key), "copied_at": utcnow()}
+    key["generated_by"] = f"pre-registered: locked key of case {src_case.name} ({key.get('generated_by') or 'person'})"
+    key.pop("locked_at", None)
+    write_json(ws / PREREGISTERED, key)
+
+
 def load_case(ws: Path) -> Case:
     p = ws / "case.json"
     if not p.is_file():
@@ -115,7 +151,7 @@ def read_json(path: Path):
 
 
 def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | None, indexer, runs: int = 1,
-           split: str = "dev") -> tuple[Case, dict]:
+           split: str = "dev", key_from: Path | None = None) -> tuple[Case, dict]:
     """Clone, resolve releases, export the old release without history, inventory it, write the
     rules, and commit. `indexer(folder) -> snapshot dict` is RepoMedic's inventory (black box)."""
     ws.mkdir(parents=True, exist_ok=True)
@@ -149,9 +185,13 @@ def create(ws: Path, repo: str, before_ref: str, until_ref: str, name: str | Non
     write_json(ws / "inventory.json", inventory)
     units = own_units(ws)  # the scale RepoMedic is scored on
 
+    committed = [".gitignore", "case.json", "rules.md", "inventory.json", "units.json"]
+    if key_from is not None:
+        preregister_key(ws, case, key_from)
+        committed.append(PREREGISTERED)
     gitops.ws_init(ws)
-    gitops.ws_commit(ws, f"[rmeval] init: {case.name} @ {before_ref} (rules written before the run)",
-                     [".gitignore", "case.json", "rules.md", "inventory.json", "units.json"])
+    gitops.ws_commit(ws, f"[rmeval] init: {case.name} @ {before_ref} (rules written before the run)"
+                     + (" + pre-registered key" if key_from is not None else ""), committed)
     return case, {"files": files, "functions": len(units["units"]), "repomedic_units": len(inventory.get("units", []))}
 
 

@@ -213,9 +213,9 @@ def test_compare_is_paired_by_bug(tmp_path):
     for commit, found in (("aaa", ["B1", "B2"]), ("bbb", ["B2", "B3"])):
         for run in ("repomedic#1", "repomedic#2"):
             rows.append({"case": "c1", "split": "dev", "eval_version": "2.0", "repomedic_commit": commit, "run": run,
-                         "bugs_total": 4, "bugs_found": found, "precision_headline": 0.5})
+                         "bugs_total": 4, "bugs_found": found, "precision_headline": 0.5, "key": "k-c1"})
     rows.append({"case": "h1", "split": "holdout", "eval_version": "2.0", "repomedic_commit": "bbb", "run": "repomedic#1",
-                 "bugs_total": 2, "bugs_found": ["B1"], "precision_headline": 0.4})
+                 "bugs_total": 2, "bugs_found": ["B1"], "precision_headline": 0.4, "key": "k-h1"})
     p = tmp_path / "ledger.jsonl"
     p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     c = compare(p, "aaa", "bbb")
@@ -224,4 +224,8 @@ def test_compare_is_paired_by_bug(tmp_path):
     rows.append({**rows[0], "eval_version": "3.0", "case": "c1", "run": "repomedic#3"})
     p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     with pytest.raises(ValueError, match="different eval versions"):
+        compare(p, "aaa", "bbb")
+    old = [{k: v for k, v in r.items() if k != "key"} for r in rows[:4]]  # scored before key fingerprints
+    p.write_text("\n".join(json.dumps(r) for r in old), encoding="utf-8")
+    with pytest.raises(ValueError, match="predates answer-key fingerprints"):
         compare(p, "aaa", "bbb")

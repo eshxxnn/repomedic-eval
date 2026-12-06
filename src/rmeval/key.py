@@ -54,6 +54,22 @@ def is_locked(ws: Path) -> bool:
         read_json(ws / "key.json").get("locked_at"))
 
 
+def promote_preregistered(ws: Path) -> None:
+    """After every run is saved: the pre-registered key (another case's locked key) becomes this case's key.json."""
+    from .draft import all_runs_saved
+    from .workspace import PREREGISTERED, key_fingerprint
+
+    if (ws / "key.json").exists():
+        raise FileExistsError("key.json already exists")
+    if not all_runs_saved(ws):
+        raise RuntimeError("not all RepoMedic runs are saved yet; every run must come before the key")
+    key = read_json(ws / PREREGISTERED)
+    if key_fingerprint(key) != key["preregistered"]["fingerprint"]:
+        raise ValueError(f"{PREREGISTERED} was changed after it was copied; refusing to use it")
+    write_json(ws / "key.json", key)
+    gitops.ws_commit(ws, f"[rmeval] key: pre-registered key from {key['preregistered']['from_case']}", ["key.json"])
+
+
 def lock_key(ws: Path, allow_unreviewed: bool = False) -> str:
     from .draft import all_runs_saved
     from .workspace import utcnow

@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .stats import mcnemar_exact, wilson
-from .workspace import utcnow
+from .workspace import read_json, utcnow
 
 
 def ledger_path(ws: Path | None = None) -> Path:
@@ -26,11 +26,14 @@ def ledger_path(ws: Path | None = None) -> Path:
 def append(ws: Path, s: dict, path: Path | None = None) -> Path:
     path = path or ledger_path(ws)
     rm = (s["provenance"].get("repomedic") or {})
+    from .workspace import key_fingerprint
+
+    key_fp = key_fingerprint(read_json(ws / "key.json")) if (ws / "key.json").exists() else None
     lines = []
     for run in s["runs"]:
         lines.append({
             "logged_at": utcnow(), "case": s["case"], "split": s["split"], "kind": s["kind"],
-            "eval_version": s["eval_version"], "judge_version": s["judge_version"],
+            "eval_version": s["eval_version"], "judge_version": s["judge_version"], "key": key_fp,
             "repomedic_commit": rm.get("commit"), "repomedic_dirty": rm.get("dirty"), "run": run["variant"],
             "model": s["provenance"].get("model"),
             "key_reviewed": s["provenance"].get("key_reviewed_by_person"), "review": s["review"]["status"],
@@ -81,6 +84,13 @@ def compare(path: Path, a: str, b: str) -> dict:
     shared = sorted(set(A) & set(B))
     if not shared:
         raise ValueError(f"no case was scored for both {a} and {b}")
+    for c in shared:  # bug B7 must mean the same bug on both sides
+        keys = {r.get("key") for r in A[c] + B[c]}
+        if None in keys:
+            raise ValueError(f"case {c}: a score predates answer-key fingerprints; re-run `rmeval score` on it")
+        if len(keys) > 1:
+            raise ValueError(f"case {c} was scored against different answer keys; recall can't be compared bug by bug "
+                             "(use `rmeval init --key-from` to reuse one key)")
     versions = {r["eval_version"] for c in shared for r in A[c] + B[c]}
     if len(versions) > 1:
         raise ValueError(f"cases were scored with different eval versions {sorted(versions)}; re-score them under one")

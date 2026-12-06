@@ -415,3 +415,51 @@ def test_agent_baseline_is_void_if_it_skips_most_files(tmp_path):
         run_agent_baseline(ws, runner=lazy)
     assert read_json(ws / "baseline-agent" / "meta.json")["coverage"] == 0.0
     assert not (ws / "baseline-agent" / "findings.json").exists()
+
+
+def test_preregistered_key_is_reused_after_the_runs_and_compare_requires_one_key(tmp_path):
+    from rmeval.ledger import compare
+    from rmeval.workspace import PREREGISTERED, key_fingerprint
+
+    rm = _rm()
+    up = make_upstream(tmp_path)
+    a_ws = tmp_path / "a"
+    create(a_ws, str(up), "v1.0.0", "v1.0.1", "demo", rm.index)
+    run_all(a_ws, rm)
+    stub = ReplayStub(rm)
+    auto(a_ws, stub, [FakeJudge()], fake_run=True, allow_unreviewed_key=True, log=lambda *_: None)
+    key_a = read_json(a_ws / "key.json")
+
+    b_ws = tmp_path / "b"
+    create(b_ws, str(up), "v1.0.0", "v1.0.1", "demo", rm.index, key_from=a_ws)
+    assert (b_ws / PREREGISTERED).exists() and not (b_ws / "key.json").exists()
+    run_all(b_ws, rm)  # runs are still allowed: key.json doesn't exist yet
+    judge = FakeJudge()
+    s = auto(b_ws, stub, [judge], fake_run=True, allow_unreviewed_key=True, log=lambda *_: None)
+    assert "key" not in judge.calls  # no new key: the pre-registered one was promoted
+    key_b = read_json(b_ws / "key.json")
+    assert key_fingerprint(key_b) == key_fingerprint(key_a) and key_b["preregistered"]["from_case"] == "demo"
+    assert s["provenance"]["key_written_after_all_runs"] is True
+    assert s["provenance"]["key_written_by"].startswith("pre-registered")
+
+    # tampering with the copy before promotion is refused
+    c_ws = tmp_path / "c"
+    create(c_ws, str(up), "v1.0.0", "v1.0.1", "demo", rm.index, key_from=a_ws)
+    k = read_json(c_ws / PREREGISTERED)
+    k["bugs"] = k["bugs"][:-1] + [{**k["bugs"][-1], "wrong_behavior": "something else"}]
+    (c_ws / PREREGISTERED).write_text(json.dumps(k), encoding="utf-8")
+    run_all(c_ws, rm)
+    with pytest.raises(ValueError, match="changed after it was copied"):
+        auto(c_ws, stub, [FakeJudge()], fake_run=True, allow_unreviewed_key=True, log=lambda *_: None)
+
+    # compare: same case name but different keys can't be paired bug by bug
+    ledger = tmp_path / "ledger.jsonl"
+    row = {"case": "demo", "split": "dev", "eval_version": "2.0", "bugs_total": 1, "bugs_found": ["B1"], "run": "repomedic#1",
+           "precision_headline": 0.5}
+    rows = [{**row, "repomedic_commit": "aaa", "key": "k1"}, {**row, "repomedic_commit": "bbb", "key": "k1"}]
+    ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert compare(ledger, "aaa", "bbb")["recall_a"] == 1.0
+    rows[1]["key"] = "k2"
+    ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="different answer keys"):
+        compare(ledger, "aaa", "bbb")

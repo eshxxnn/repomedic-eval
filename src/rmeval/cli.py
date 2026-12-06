@@ -132,13 +132,17 @@ def init(ws: Path = typer.Argument(..., help="New, empty workspace folder (OUTSI
          name: str | None = typer.Option(None, help="Case name (default: repo name)."),
          runs: int = typer.Option(1, help="RepoMedic runs for this case, declared now; every run counts."),
          split: str = typer.Option("dev", help="dev (misses may be inspected) or holdout (summary only)."),
+         key_from: Path | None = typer.Option(None, "--key-from", help="Reuse the LOCKED key of another case on the same release (pre-registered: it can't reflect this case's runs). The case takes that case's name, so `compare` pairs them."),
          repomedic: Path | None = RM_OPT) -> None:
     """Set up a case: clone, export the release WITHOUT history, inventory it (rmeval's own), write rules.md."""
-    from .workspace import create
+    from .workspace import create, load_case
 
     rm = _rm(repomedic)
+    if key_from is not None and name is None:
+        name = load_case(key_from.resolve()).name
     try:
-        case, info = create(ws.resolve(), repo, before, until, name, rm.index, runs=runs, split=split)
+        case, info = create(ws.resolve(), repo, before, until, name, rm.index, runs=runs, split=split,
+                            key_from=key_from.resolve() if key_from else None)
     except (GitError, BlackBoxError, FileExistsError, ValueError) as e:
         _fail(e)
     typer.echo(f"Case       : {case.name} (eval {case.eval_version}, {case.split}, {case.runs} run(s))")
@@ -147,6 +151,8 @@ def init(ws: Path = typer.Argument(..., help="New, empty workspace folder (OUTSI
     for n in case.notes:
         typer.echo(f"Note       : {n}")
     typer.echo("Rules      : rules.md written and committed before the run.")
+    if key_from is not None:
+        typer.echo(f"Key        : pre-registered from {key_from} (becomes key.json after the runs)")
     typer.echo(f"Next       : rmeval auto {ws}")
 
 

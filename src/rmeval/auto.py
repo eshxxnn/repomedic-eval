@@ -22,13 +22,13 @@ from .assess import assess_variant, calibrate
 from .baseline import run_agent_baseline, run_baseline, run_matched_baseline
 from .draft import draft_key
 from .judges import build_key, memory_probe
-from .key import is_locked, lock_key
+from .key import is_locked, lock_key, promote_preregistered
 from .llm import LimitReached
 from .replay import replay_all
 from .review import make_sample
 from .runner import next_run_index, run_case
 from .score import NeedsInput, score
-from .workspace import load_case, read_json, variant_names
+from .workspace import PREREGISTERED, load_case, read_json, variant_names
 
 
 class Waiter:
@@ -101,7 +101,10 @@ def auto(ws: Path, rm, judges, *, model: str = "sonnet", fake_run: bool = False,
                 log("[key] mechanical, from the sealed mutation list")
                 synthetic_key(ws)
         else:
-            if not (ws / "key.draft.json").exists():
+            if not (ws / "key.json").exists() and (ws / PREREGISTERED).exists():
+                log("[key] pre-registered key (locked in another case before these runs) becomes key.json")
+                promote_preregistered(ws)
+            if not (ws / "key.draft.json").exists() and not (ws / "key.json").exists():
                 log("[key] draft")
                 draft_key(ws)
             if not (ws / "key.json").exists():
